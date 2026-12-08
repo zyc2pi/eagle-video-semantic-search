@@ -1,7 +1,393 @@
 # 任务记录归档
 
-本文件保存 AGENTS.md「任务记录」中较早的历史任务（TASK-20261031-001 及更早），内容按原样迁移，未删改。
+本文件保存 AGENTS.md「任务记录」中较早的历史任务（TASK-20261207-008 及更早），内容按原样迁移，未删改。
 新任务仍记录在 AGENTS.md；需要追溯旧决策、验证范围或已知边界时查阅本文件。
+
+### TASK-20261207-008 — 进出「全部主题」免重复加载与 DOM 复用
+
+- 状态：ready-for-human
+- 根因：① `js/eagleBridge.js` 非强制素材缓存仅 10 秒，大库（7 万视频）进出仓库或切换主题时频繁阻塞在 `eagle.item.getAll()` 并反复重建 7 万条 `pathMap`/`byId`；② `js/warehouse.js` `open()` 每次等待 `Bridge.refreshPathMap()` 且调用 `renderCards()` 执行 `grid.replaceChildren()` 清空重建全部主题卡片与封面，即使清单 `_fingerprint` 与筛选条件未变；③ `js/warehouse.js` `load()` 原地 hydrate `data.entries` 且往返同一未变更主题时仍重复读盘与重建 `#results`。
+- 修改：`js/eagleBridge.js` 将非强制视频缓存 TTL 提升至 3 分钟（显式索引/新素材检查/清理/手动刷新仍强制重读），同步维护 `idMap` 与 `cacheVersion` 并暴露 `cachedPathMap()`/`cachedIdMap()`/`cacheVersion()`，同批素材免重复构建 Map；`js/search.js` `loadResults()` 直接复用 `Bridge.cachedIdMap()`；`js/warehouseCards.js` 新增基于清单 `_fingerprint`、分类/筛选/视图的渲染签名与 `reuse()`，未变更时保留现有 `#warehouse-grid` 卡片与已加载封面并恢复滚动位置（`clearSelection` 同步清卡片选中态）；`js/warehouse.js` `open()` 优先复用已温热 `Bridge` 映射并保留同集合滚动位置，命中 `cards.reuse()` 时不重建 DOM；`load()` 往返同一未变更且 `Bridge.cacheVersion()` 未变动的主题时直接切回并恢复滚动位置，加载其他主题则 hydrate 到非 getter 浅拷贝以保持 `data.entries` 懒加载。同步 `docs/contracts/warehouse.md`、`tests/libraryIdentity.test.js` 与 `tests/smoke/warehouse.js`。
+- 验证：全部 `js/*.js` 与 `tests/smoke/warehouse.js` 语法检查、全量 36 组插件单元测试（含 `tests/libraryIdentity.test.js` 缓存复用回归）、Edge 无头浏览器冒烟（`smoke:selection` 含侧栏「全部主题」与「返回仓库」DOM 复用及同主题复用回归、`smoke:batch`、`smoke:projects`、`smoke:layout`、`smoke:preview`）及 `git diff --check` 全部通过。未在真实 Eagle 窗口中重载验收。
+
+### TASK-20261207-007 — 仓库批量更新共享检索与后台原子提交
+
+- 状态：ready-for-human
+- 修改：Lance 按列读取并自适应缓存，文本批量接口共用索引与请求内显存快照，按原主题编码与评分形状保留 FP16 精度。仓库固定本轮素材、索引与范围快照，后台线程逐主题对比、暂存，确认后对所选主题校验版本并一次提交清单和备份。旧服务降级逐条重放。索引 revision 未覆盖全部外部输入，继续按实际配方重算。
+- 宿主兼容修复：Eagle 渲染进程的 V8 平台拒绝创建 Worker，改用同一个 `Eagle.exe` 的独立 Node 后台进程执行仓库任务。使用本机 Eagle 可执行文件与临时仓库验证紧凑结果、范围、逐主题冲突隔离、单份备份、临时文件清理及仓库包导出，Edge 批量更新冒烟通过。当前 Eagle 插件窗口待重载验收。
+- 黑屏根因与修复：解析 6 份 Crashpad 转储的 `MemoryInfoListStream` 与线程栈，确认无第三方注入 DLL，主线程与后台 GC 线程均会在 V8 Sandbox 64 KiB 子空间释放区间后尝试 `VirtualFree(..., MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)` 合并紧邻的已提交尾块时触发 `ERROR_INVALID_ADDRESS (487)`（早期大对象未移出 IPC 时为 `14,016 KiB + 2,624 KiB = 16,640 KiB`，移出后 5 份全为 `128 KiB + 64 KiB = 192 KiB`）。对应唯一超过 64 KiB 的渲染进程 IPC 负载为视觉主题「黑白复古动画」`96,886 B`（`v8.serialize` 97,436 B → 64 KiB 对齐 128 KiB）在 `child_process.fork(..., { serialization: 'advanced' })` 中触发 `v8.serialize()` 缩容。`js/archiveStore.js` 将 Electron 渲染进程子进程改用 `serialization: 'json'`（去掉 `workerData` 中的空 `Map` 并兼容 `scopes` 数组序列化），新增 `batchSession.loadRecipe()` 将配方读取、`image_base64` 请求回填与 `reviewFile`/`reviewCompact` 配方复用全部留在子进程内；`js/warehouseUpdates.js` 批更新不再在渲染进程读取或回传大体积 `image_base64`。
+- 批更新后浏览卡顿/灰屏内存峰值修复：实机重载后「全部更新」已零崩溃原子提交 34 个主题，但提交后渲染进程浏览阶段曾飙至 611 MB RAM / 118.5s CPU 并出现合成层失联灰屏。定位两处渲染进程 230 MB 级大 JSON 峰值：① `js/warehouseCards.js` 可见卡片并发 `hydrateEntry(['cover','matches'])` 读取并常驻全部 `matches` 仅为了取首帧封面；② `js/topicRelations.js` 在渲染进程逐主题读取/校验/解析全部 39 个主题（230 MB / 293,841 片段），触发 837.6 MB 峰值 RSS、769.5 MB 堆内存及 357 ms 主线程阻塞。修复：`js/archiveStore.js` 在 `summary` 持久化首条封面信息 `coverMatch` 并新增 `readCoverMatchAsync`（旧清单仅 `fs.promises.open` 读取前 8 KiB 解析首元素，不驻留 `matches`）；`js/warehouseCards.js` 改为 6 并发仅读 `['cover']` + `readCoverMatchAsync`；`js/archiveStore.js` 与 `js/archiveWorker.js` 新增后台进程 `membershipIndex()` / `membershipIndexAsync({ signal })`（按视频分组压缩，支持取消），`js/topicRelations.js` 消费紧凑归属表（旧环境回退逐主题临时对象构建不驻留）且 `showCompare` 仅按需临时加载所选两主题；`previewMissingVideos` 改用临时对象避免驻留。39 主题实测：封面扫描 15 ms / +0.6 MB 堆且 39 项全保懒加载；归属索引压缩至 4.93 MB，渲染进程加载 78 ms、主线程最大阻塞 29 ms、GC 后常驻 29.0 MB 堆 / 76.2 MB RSS，773 条跨主题抽样反查 0 偏差。已清理早期崩溃遗留 `warehouse/.batch-j7zpxs`。同步 `docs/contracts/warehouse.md` 与 `tests/warehouseResources.test.js`、`tests/archiveStoreWorker.test.js`。
+- 实测：100,587 个场景、356,040 条向量、39 个主题中 35 个有配方。按本地 Eagle 元数据还原范围，旧 5006 以本机 HTTP 逐条请求用时 162.03 秒、540.27 MB，新实现以隔离 Flask 客户端冷缓存 14.72 秒、热缓存 10.50 秒、gzip 5.88 MB。34 个文本主题的片段、相似度、代表帧及排序与旧服务一致，视觉主题返回结果一致。真实仓库副本对比与暂存 11.65 秒，确认后 34 个主题原子写入 51 毫秒，新增一份备份。
+- 验证：后端 108 项定向测试、插件单测、Edge 批量更新及文件夹范围冒烟通过。整轮仍高于 2～6 秒目标，实际 Eagle 窗口和端到端耗时待重载后验收。
+
+### TASK-20261207-006 — 侧栏项目搜索缓存限 5 条与项目页按类别聚合
+
+- 状态：ready-for-human
+- 目标：侧边栏每个剪辑项目下「搜索缓存」单次最多展示 5 条；项目工作区「搜索缓存」Tab 按类别聚合，避免剪贴板图片刷屏掩盖其他搜索。
+- 修改：`js/warehouseNavigation.js` 将侧栏项目搜索缓存限制为最多 5 条（`SIDEBAR_CACHE_LIMIT = 5`），超出时渲染「查看全部缓存（+N）」入口并跳转至项目工作区「搜索缓存」Tab，同时按文本/图片/置顶区分侧栏图标；`js/editProjects.js` 新增 `cacheCategory()`（区分 `文本搜索`、`画面找相似`、`接续画面`、`混合检索`、`样例 / 参考池`、`时序检索`、`剪贴板图片`、`其他检索`）与 `renderProjectSearchList()`，顶部提供类别筛选胶囊，总览按 `已置顶` + 各类别折叠分组（多分组时每组默认展示前 3 条并支持行内「展开其余 N 条 / 收起」），含 `image_base64` 的剪贴板与画面记录行内附缩略图预览；同步 `css/style.css`、`docs/contracts/warehouse.md` 与 `tests/smoke/editProjects.js`。
+- 验证：`js/warehouseNavigation.js`、`js/editProjects.js`、`tests/smoke/editProjects.js` 语法检查，Edge 无头浏览器 `smoke:projects` 与 `smoke:theme` 冒烟测试、浅/深色实景截图核对及 `git diff --check` 全部通过。未在真实 Eagle 窗口中重载验收。
+
+### TASK-20261207-005 — 精简模型管理和视觉搜索设置文案
+
+- 模型卡片直接显示用途和状态，操作简化为「下载」「删除」。检索模型下拉使用易读名称，视觉搜索设置明确最低相似度、与最高分的最大差值及片段评分方式。
+- 验证：设置脚本语法、模型列表单测、Flask 客户端的六条模型清单以及差异检查通过。未重载 Eagle 或重启搜索服务。
+
+### TASK-20261207-004 — 整理设置页「库工具与维护」
+
+- 状态：ready-for-human
+- 素材库、索引、服务诊断和搜索评测按行分组。索引重建和离线导入导出说明默认折叠，建索引参数区的提示补充新入口。评测记录开关与评测汇总相邻，窄窗分组标题放在操作上方。
+- 验证：Edge 的设置、扩展功能冒烟测试通过。检查了浅色与深色窄窗布局、键盘展开收起和索引覆盖清单入口。未在 Eagle 宿主重载。
+
+### TASK-20261207-003 — 剪辑项目置顶「全部」与空结果项目限制快捷切换
+
+- 状态：ready-for-human
+- 目标：在侧栏「剪辑项目」顶部默认置顶「全部」（不限文件夹），并在组合筛选无结果且由当前项目限制导致时，于提示下方提供「切换至全部」和「调整项目范围」两个快捷选项。
+- 修改：`js/warehouseNavigation.js` 在「剪辑项目」列表首位固定渲染「全部」（`#project-nav-all`），无激活项目时高亮显示蓝点；`js/editProjects.js` 新增 `switchToAll()` 与 `openScopeDialog()`，支持在不清空当前搜索/主题视图的情况下退出项目并重置范围为整个库（关闭跟随与额外排除），同步用于上下文条「退出项目」；`js/search.js` 在空结果渲染时校验去除当前项目范围或默认筛选后是否仍有片段，确属项目限制时展示项目原因、可恢复片段数及「切换至全部」「调整项目范围」两个按钮，叠加其他非项目筛选导致无结果时不误判；同步 `css/style.css`（`.empty-state-actions` 开启 `pointer-events: auto` 及「全部」网格图标/激活态）、`docs/contracts/warehouse.md` 与 `tests/smoke/editProjects.js`。
+- 验证：`js/editProjects.js`、`js/warehouseNavigation.js`、`js/search.js`、`tests/smoke/editProjects.js` 语法检查，定向单元测试（`ui`/`dedupFiles`/`searchReliability`/`scopeSelection`/`searchRecipe`），Edge 无头浏览器冒烟（`PROJECTS`/`SCOPE`/`SESSION_SCOPE`/`FILTER`）及 `git diff --check` 全部通过。未在真实 Eagle 窗口中重载验收。
+
+### TASK-20261207-002 — 点 X 关窗后后台 Python 保留 30 秒再优雅退出
+
+- 状态：ready-for-human
+- 根因：Eagle 4.0 普通窗口模式点右上角 `X` 时直接销毁插件渲染进程（`manifest.json` 的 `keepAlive` 未保活窗口），导致 `onPluginBeforeExit`/`beforeunload` 立即关闭管道、进程退出触发 stdin EOF，后端收到 EOF 后立即退出，无法保留 30 秒。
+- 修改：后端 `eagle_lifecycle.py` 新增 `PluginLifecycle` 宽限状态机（`--plugin-grace-seconds`），在 stdin 关闭、窗口 `detach` 或绑定渲染进程退出后保留 Python 服务与模型 30 秒，30 秒内新窗口可通过受控制凭据保护的 `POST /api/v1/lifecycle/attach` 取消倒计时并改绑新渲染进程 PID；到期无窗口附着时先取消排队/活动索引（最多 15 秒收尾），再温和 `terminate` 子进程并等待最多 3 秒后清理残留退出；Eagle 主进程退出仍取消宽限期立即收尾；非 `--plugin-stdin` 启动的共享/手动服务返回 `managed: false` 不受影响。`maintenance.py` 与 `text_search.py` 在 `search-service.lock` 冲突时返回退出码 42。插件 `js/api.js`、`js/service.js`、`js/plugin.js` 改用 `--plugin-grace-seconds 30`，`onPluginBeforeExit`/`beforeunload` 改为非强杀卸载通知（`keepalive` detach + 关闭管道交由后端计时），重连自动 `attach`，遇 409 收尾等待旧进程退出再拉起、遇 42 等待冷启动实例就绪。同步 `docs/contracts/index-service.md` 与后端 `AGENT.md`。
+- 验证：全部 `js/*.js` 语法检查、插件 `reliability`/`serviceControl`/`indexRetry` 单测、后端 `py_compile` + `tests.test_eagle_lifecycle`/`tests.test_local_control`/`tests.test_api_v1`（54 项）、Windows 真实命名管道子进程宽限期隔离验证及 `git diff --check` 通过。需在 Eagle 中重启 5006 服务并重载插件后做真实点 X 关窗 30 秒验收。
+
+### TASK-20261207-001 — 索引任务瘦身与源文件缺失提示
+
+- 任务主文件仅存摘要。逐文件异常和小批路径按任务存储。插件轮询使用摘要接口，历史详情按异常优先级显示至多 500 项。
+- 侧栏与索引覆盖清单区分新视频未索引和源文件缺失。自动索引按新视频或索引失效路径触发。
+- 验证：后端 55 个用例、插件 5 组定向用例和修改脚本的语法检查通过。519 MiB 的真实历史副本约 8.2 秒迁移至 32,487 字节，冷读 1.25 毫秒。真实 Eagle 提交 70,034 项增量任务并轮询至完成，结果为已索引 69,287、跳过 742、失败 1、源文件缺失 4。5006 重启加载最终代码后，终态摘要为 920 字节。
+- 性能边界：真实路径副本的任务提交函数约 23 毫秒。Flask 测试客户端的完整 POST 在单路径列表及同时携带等长运镜列表时分别约 116 和 192 毫秒。
+
+### TASK-20261206-001 — 前端视觉与排版统一
+
+- 状态：ready-for-human
+- 目标：按用户选择，以中等幅度优化视觉与排版：界面观感、间距、深浅色一致和信息层级。
+- 修改：仅 `css/style.css` 及两处 JS 内联色。新增 `--accent-fg`、`--danger-text`，强调色或危险色作文字时统一使用这两个变量（深色分别提亮为 #5eaaf5、#ff6b62）。`--link` 改指向 `--accent-fg`，深色 `--accent-soft` 改与主色同色相。去掉未定义的 `--surface`。合并重复的 `.tag-chip`，修复悬停时浅蓝底配灰字。按钮补充颜色过渡；`.toast.error` 原先不可见，现显示红色左边线。
+- 版面：设置页标签改为与项目工作区一致的下划线样式（`:is(.settings-tabs, .project-tabs)`）。筛选弹层中运镜两个下拉框各占半行，「分析运镜 / 分析指定范围 / 还原排序和筛选」改回填充按钮，原先在菜单内显示为透明文字。项目工作区去掉描边卡片，改为灰底分区，内部控件用白底；缓存和主题行改为悬停高亮，参考池卡片与结果卡片同款，移除按钮悬停时才显示。项目标题字号与仓库页统一。侧栏空提示缩小，分类行间距统一。修复 `.settings-group` 内输入框因选择器优先级不足而没有白底的问题。
+- 验证：`js/search.js`、`js/scopeController.js` 语法检查及 `git diff --check` 通过。Edge 冒烟 PROJECTS、SCOPE、SESSION_SCOPE、FILTER、THEME、SETTINGS、EXTENSIONS 七个分段全部通过。夹具已截取改动前后浅/深色的搜索、筛选、预览、项目页、仓库和设置截图对比。未在真实 Eagle 中重载验收。
+- 预览区整理（用户反馈顶部预览「淡和乱」）：顶部预览为白底，按钮原用白底加投影，几乎看不出边界。现在按钮外观由 `--pv-btn-*` 变量按布局切换：侧栏保持白底轻投影，顶部改为灰色填充。「以片找同色 / 从画面取色」、文件夹胶囊、「⋯」、标签统一为 28px 高、12px 字。DOM 顺序调整为时间线 → 找相似工具行 → 颜色工具 → 底部操作行，时间线改为 8px 细条。顶部预览中逐帧箭头与操作按钮同行并在内部换行；侧栏布局不变。补跑 Edge 冒烟 PREVIEW、LAYOUT、PROJECTS、THEME 分段。
+
+### TASK-20261205-001 — AI 工作区风格剪辑项目与搜索缓存重构
+
+- 状态：ready-for-human
+- 目标：重构侧边栏「搜索仓库」与「剪辑项目」UI 逻辑，取消模态大弹窗，改为类似 AI Projects 的左侧项目树 + 独立项目工作区主页。
+- 修改：`js/editProjects.js` 新增项目级持久化搜索缓存（`projects/<hash>-cache/<searchId>.json`，最多 30 条非置顶、支持秒开回看/置顶/改名/重搜/删除）、默认筛选偏好（最短时长/最低美学分/每素材上限/隐藏相同文件）、主题分镜顺序调整、参考池可视化（支持移出与以参考池找相似）及整项目/参考池 FCP7 XML 粗剪时间线导出。`js/warehouseNavigation.js` 将侧边栏拆分为「剪辑项目」与「公共主题库」两区，项目文件夹可展开查看「已保存主题」与「搜索缓存」，归属项目的无分类主题不再重复堆在公共「未分类」中。`index.html`、`css/style.css`、`js/warehouse.js`、`js/warehouseCards.js`、`js/scopeController.js` 移除旧 `#project-open` 与 `#project-dialog`，新增 `#project-page` 工作区主页（4 个 Tab：搜索缓存/项目主题/灵感镜头/参考池）、搜索页 `#project-context-bar` 上下文条以及公共仓库右键「复制到项目」。同步 `docs/contracts/warehouse.md` 与 `tests/smoke/editProjects.js`。
+- 验证：全部 `js/*.js` 语法检查通过；Edge 无头浏览器 `PROJECTS`、`SCOPE`、`SESSION_SCOPE`、`FILTER` 四个冒烟分段全部通过；`git diff --check` 通过。尚未在真实 Eagle 窗口中重载验收。
+- 回归修复：缓存重搜使用原检索条件并刷新原条目，置顶与 30 条非置顶额度独立。快照回看恢复视图、筛选和选色结果。参考池相似搜索走可重放的反馈检索，移出项不会因普通预览或拖出恢复，导出使用源帧率。公共「未分类」列表与批量更新排除项目主题，项目主页的一次性全库开关保留当前搜索输入。
+
+### TASK-20261204-001 — 顶栏颜色搜索
+
+- 搜索和主题卡片移除色点行。顶栏「颜色」支持色相条、饱和度／亮度面板、常用色和 HEX 输入，可清除单独的颜色条件或扩大搜索范围。
+- Edge 项目工具分段通过，覆盖卡片无色点、常用色筛空、面板取色、HEX 命中、清除恢复和停帧取色同步。尚未在真实 Eagle 窗口中重载检查。
+
+### TASK-20261203-001 — 剪辑项目、灵感与镜头比较
+
+- 状态：ready-for-human
+- 审查修复：停帧取色限制到有效像素，缩略图复用采样画布。颜色与运镜只在同批结果叠加。灵感范围随结果切换，预览与拖拽合并保存。Edge 项目和会话范围分段通过，覆盖取色边界、急慢推互排、文件夹外候选、返回灵感及手动应用范围；临时项目 JSON 验证换库刷写隔离。
+- 新增项目独立主题、范围、浏览与拖拽信号、关联灵感抽取；快捷轨按库共享近期文件夹计数。片段卡片支持 Ctrl＋滚轮缩放、Lab 色板和范围内同色搜索；可用停帧、锚定词与最多 300 个缓存缩略图重排构图。
+- 运镜按镜头头尾分别缓存，当前列表默认一次最多分析 300 个缺数据镜头，支持选中项、文件夹、方向和强度。新增入库范围按此版本首次打开素材库的时间和 importedAt 确定，旧索引保持原格式。
+- Edge 项目与范围分段、搜索和索引定向单测，以及后端临时 Lance、合成运动与 DINOv3 缓存图验证通过。未重载 Eagle，真实素材的主观排序及复杂运镜准确率待验收。
+
+### TASK-20261202-001 — 搜索、仓库与时间线优化
+
+- 状态：ready-for-human
+- 完成异步文件去重、仓库清单读取与备份扫描，拆分缩略图、详情、范围和浏览器测试模块；设置分组、剪辑快捷键和评测分组已更新。
+- 混合帧率时间线按累计位置取整，支持帧率选择、音轨探测、前后余量和评分标记。61 段回归样例导出 775 帧；以临时生成的无声和立体声媒体通过导出入口核对音轨、边界与标记。
+- 时间线修复未知时长时后余量被截断的问题。定向回归覆盖同源多段正反顺序、缺少项目路径时使用系统 ffprobe，以及无 Eagle 的浏览器下载。
+- 15 个定向单元测试文件及 8 个 Edge 分段通过，覆盖设置、范围、布局、结果选择、扩展、连续收录、预览与异步去重。真实大库耗时及剪辑软件导入待验收。
+
+### TASK-20261201-001 — 插件代码审查与搜索副本修复
+
+- 状态：ready-for-human
+- 搜索前后端按不同镜头分配名额，同时返回入选镜头的实际副本。按文件夹、标签筛选和取消隐藏可取回副本；修复采样区之外内容不同的误判，以及 MP4 封装头大小不同的漏判。VideoJev 按实际命中帧评分，同请求内相同 JPEG 复用推理。
+- 主题封面和编辑器删除使用版本校验，人工收录或移除使旧新素材计数失效。整理素材时保留路径映射，预览和排除使用最新归属。时间线与比较预览修复 UNC 及特殊字符路径。
+- 索引提交和失败项重试固定原请求；关闭自动索引或窗口会放弃尚未发送的自动提交。任务待确认期间保护服务端口。设置页保留离线模型和用户现场选择，重启失败显示实际状态。
+- 验证：76 个 JavaScript 文件语法、11 个插件定向单测文件、19 个后端用例、Edge 设置与文件夹范围两个分段，以及本地和 UNC 时间线 XML 生成检查通过。5006 当时未监听，未启动真实 Eagle、运行模型或写入真实素材。真实大库首次完整校验耗时和剪辑软件导入尚未验收。
+
+### TASK-20261127-003 — 预览区所在文件夹胶囊与排版优化
+
+- 状态：ready-for-human
+- 目标：将预览区「打开所在文件夹」改为显示该素材实际所属的文件夹名称（多归属全部列出），把「排除该子文件夹」改为每个文件夹名后的 `×` 按钮，并支持一次排除该素材所在的全部文件夹，同时精简顶部预览区排版。
+- 修改：`js/eagleBridge.js` 新增缓存的 `itemFolders(item)` 返回各最小子文件夹名称与路径，并扩展 `locateInEagle(itemIds, preferredFolderId)` 支持打开指定文件夹；`index.html`、`js/search.js`、`js/plugin.js` 与 `css/style.css` 将逐帧箭头与「以当前帧找相似 / 找接续画面 / 更多这类」合入 `.preview-toolbar` 同一行，下方操作行以 `#preview-folders` 渲染各文件夹胶囊（点击打开对应文件夹、末尾 `×` 排除该文件夹，归属多个文件夹时提供「排除全部」），并在「整理所选 → 排除最小子文件夹」多文件夹弹窗内同步增加「排除全部」选项。同步 `docs/contracts/ui-preview.md`。
+- 验证：`node --check`（`js/eagleBridge.js`、`js/search.js`、`js/plugin.js`）、`tests/eagleBridge.test.js`、`tests/searchReliability.test.js`、`tests/dedupFiles.test.js` 及 `git diff --check` 通过。未在真实 Eagle 宿主中重载验收。
+
+### TASK-20261127-002 — 结果筛选新增「隐藏相同文件」去重
+
+- 状态：ready-for-human
+- 目标：同一视频文件分别导入 Eagle 不同文件夹形成独立素材副本时，在搜索与主题结果内支持按文件内容去重。
+- 修改：筛选弹层「结果内筛选」新增 `result-dedup-files`（「隐藏相同文件」，默认开启，随会话与主题浏览位置保存并受清除筛选恢复默认）。`js/search.js` 对当前候选中字节大小相同或宽高与时长相同的不同路径计算 SHA-256 内容指纹（MP4/MOV 跳过封装头直接校验最大 `mdat` 媒体流，避免仅 `moov` 时间戳不同导致漏判；≤256KB 全量，更大文件取首/中/尾各 64KB + 长度，按路径与 mtime 缓存），跨副本重叠镜头按原相似度仅保留高分项，同视频非重叠镜头保留，且与 `videoLimit` 共用内容指纹分组。后端新增 `A_coreUtils/search/file_dedup.py`，在视觉/混合/反馈/时序检索的 `top_k` 截断前及文本精搜（VideoJev/MiniRerank）的 `rerank_top_k` 截断前默认执行同文件流式去重，不减少单次搜索上限。同步 `js/warehouse.js`、`index.html`、`css/style.css` 及 `docs/contracts/search.md`。
+- 验证：`node --check`（`js/search.js`、`js/warehouse.js`）、新增 `tests/dedupFiles.test.js`、`tests/searchReliability.test.js` 与 `git diff --check` 通过。未在真实 Eagle 宿主中重载验收。
+
+### TASK-20261127-001 — VideoJev 精搜与美学评分
+
+- 三种索引选帧模式记录绝对帧号，旧索引保留回退。精搜使用命中帧；美学分支持随搜或对勾选片段单独评估，可随主题保存。
+- RTX 3070 Ti Laptop 8GB 在旧索引上完成真实 2B 推理。随搜与按需接口对同一帧均返回 64.19。Edge 定向冒烟覆盖勾选评分、徽标、排序、筛选与主题保存。Eagle 宿主里的交互与真实库导入尚未验收。
+
+### TASK-20261125-001 — 视频语义搜索按开窗启动
+
+- 普通窗口插件按需加载。Eagle 的 `onPluginShow` 或可见窗口收到的 `onPluginRun` 触发服务启动，关窗后 30 秒内重开可复用模型。
+- 首次开窗卡在加载状态时，控制台显示插件环境未暴露 `ipcRenderer`。修复后在 Eagle 中绕过脚本缓存重载，确认 5006 由插件拉起、健康检查成功、状态灯转绿。索引重试和服务控制单测通过，仓库定向冒烟覆盖隐藏运行和首次开窗的启动去重。
+
+### TASK-20261119-001 — 记住搜索范围并修复索引任务列表超时
+
+- 首次使用整个库并关闭跟随。按素材库保存最近选择，重新打开时恢复；清除筛选将整个库存为最新选择。
+- 索引恢复、提交检查和历史列表请求摘要；逐文件结果在展开任务时读取。后台恢复失败不再覆盖侧栏索引覆盖提示。
+- 范围选择、接口及索引重试定向检查见本次交付。后端 Flask 隔离验证用实际历史得到约 19 KB 的任务摘要，冷读约 7.3 秒。完整后端单测启动时 PyArrow 原生导入崩溃；需要在当前索引任务结束后重载 Eagle 插件与 5006 服务并验收。
+
+### TASK-20261118-001 — 插件整体审查与定向优化
+
+- 状态：ready-for-human
+- 后续三项：新素材检查一次整理导入时间，按各主题更新时间取候选；跟随轮询复用选中快照并让手动范围操作优先；离线评测新增按固定查询配对的 `--compare` 入口和接续参考样例。warehouseNewMaterials、scopeSelection、evaluation 定向测试通过，命令行读取两份未执行模板得到 30 对查询、0 对可评分。未进行真实素材测评。
+- 范围：整库不限时间的范围解析跳过素材枚举，递归文件夹查询按 8 个分批去重；服务按端口复用尚在加载的自启动进程，真正退出立即释放；人工评测标注绑定搜索结果会话，遇到不兼容的评测文件保留原件并提示。
+- 验证：修复 reliability 和 indexRetry 过期夹具。运行 eagleBridge、searchRecipe、reliability、indexRetry、serviceControl、searchReliability、evaluation 单元文件；覆盖冷启动隐藏重开、文件夹批次与去重、主题与搜索标注隔离。未启动真实 Eagle 或 Python 后端，未运行真实素材测评。
+
+### TASK-20261115-001 — 固定范围与实时跟随 Eagle 选中拆分，定位勾选
+
+- 状态：ready-for-human
+- 目标：筛选弹层范围控件更醒目美观；实时跟随 Eagle 选中文件夹作为独立功能且默认开启，固定范围（整库/指定/排除）另行选择；「加入 Eagle 当前选中文件夹」换位置，点击后展开、勾选并把该文件夹滚到树中间。
+- 过程：首版把跟随做成默认范围模式并给按钮加大阴影，用户反馈按钮丑且两者应为不同功能（跟随是实时改变，选择范围是固定），改为现方案。
+- 修改：新增会话字段 scopeFollow（默认 true，不持久化），SearchRecipe.scopeFromConfig 统一计算：跟随开启且有选中项时覆盖固定范围，否则用固定范围，另排除均生效。plugin.js 窗口可见时每1.5秒及获得焦点读取选中项，变化即重算本地筛选（搜索中跳过）；打开/换库/清除筛选恢复整库加跟随；弹窗应用指定/排除自动关闭跟随；跟随开启时右键排除记为另排除。弹窗去掉跟随单选，定位按钮移到文件夹树上方工具行，排除模式下保留排除，定位行高亮居中。筛选弹层「范围」改为标签列＋与下拉框同宽的按钮（轻阴影、右箭头，被跟随覆盖时变淡），下方为跟随复选框与当前跟随文件夹。README、search 契约同步。smoke 夹具补 Service.resume/suspend 与 onPluginHide 桩（TASK-20261114-001 遗留），getSelected 默认空选择；SCOPE 分段新增实时跟随切换、定位居中断言，SESSION_SCOPE 先关跟随再测排除。
+- 验证：修改 JS node --check；scopeSelection/folderTree/searchRecipe/ui 单元通过；Edge headless SCOPE、SESSION_SCOPE、FILTER、EXTENSIONS、THEME 分段通过，截图核对深色筛选弹层与范围弹窗。reliability、indexRetry 单元因 TASK-20261114-001 的 service/onPluginHide 改动缺测试桩失败，本任务未处理。
+- 边界：未在真实 Eagle 中重载验收，轮询 eagle.folder.getSelected 的开销与选中变化在大库上的重算耗时未实测（只在选中变化时读取全库素材清单）。浅色筛选弹层未截图。未提交或推送。
+
+### TASK-20261114-001 — 关闭检索插件后释放 Python 后台
+
+- 状态：ready-for-human
+- 目标：按用户要求，关闭视频语义搜索窗口或 Eagle AI 搜索设置面板后退出对应 Python 模型服务，重开按需加载。
+- 后续调整：旧文本搜索关窗后保留模型30秒，期间重开取消释放；超时才关闭管道并沿用最多15秒收尾。重复隐藏不延长倒计时，真正退出/重载仍立即清理。仅语法和静态差异核对，未启动或重载插件。
+- 搜索启动修复与实测：原生线程栈确认 OpenBLAS 初始化的 PeekNamedPipe 被后台同步读管道阻塞；将 Python/ReadFile 阻塞读取改为每200毫秒 PeekNamedPipe 查询，保留原关闭收尾逻辑。用户授权后确认插件重开已加载修复，FG-CLIP2 在 CUDA 上加载并预热完成，5006 health 成功且插件连接灯为绿色；Python AST、UTF-8无BOM及差异检查通过。未触发实际搜索或建索引，30秒关窗释放链路未另做实测；本聊天操控运行时已释放，未发现残留 codex-computer-use.exe。
+- 修改：搜索 service/plugin 接入 Hide、BeforeExit 和 unload，专用 stdin 管道 EOF 通知后端取消索引、最多15秒收尾退出；关闭时暂停自动索引及轮询，快速关开等待旧进程结束。后端 eagle_lifecycle 保留主进程句柄兜底，不强杀其他消费者启动的共享实例。AI 搜索安装目录的 api-server/python-server/server 接入最后一个面板 SSE 断开后3秒释放、串行重开恢复、正常关闭先停止同步并沿用数据库 shutdown，超时及 renderer 异常由管道兜底。
+- 验证：4份 JavaScript 语法、3份 Python AST、UTF-8无BOM、相关 diff 检查通过；text_search.py 与本轮修改前备份对比确认仅增加管道选项，保留原有修改。未运行测试、启动/重启服务或操作宿主；关闭再打开的实际行为待插件重载后验收。目前两个模型后台均未重启，视频压缩监督器仍 running。
+- 边界：当前驻留的旧 renderer 尚未加载本轮源码，需下次重载插件生效。AI 搜索为本机安装文件修改，商店更新可能覆盖；原文件备份在系统临时目录 eagle-lifecycle-before-20261114。未提交或推送。
+
+### TASK-20261106-005 — 景别识别迁为独立 Eagle 插件
+
+- 状态：ready-for-human
+- 目标：用户不希望继续向语义搜索增加模型，明确选择独立Eagle插件，对选中素材或文件夹批量景别识别并打tag。
+- 交付：`D:\景别识别器`，独立manifest/界面/Node批次进程/Python推理。所选素材与所选文件夹两种范围，文件夹递归逐ID查询并去重；默认跳过已有景别标签，未知不写入，成功按最新tags合并`景别:*`。显示进度、失败/待确认/未处理，可停止。换库和迟到响应保护，保存前核对库/ID/路径/文件指纹。
+- 资源：4.7-1B模型与专用runtime已从后端迁至新插件目录；每批只加载一次，完成/停止/窗口卸载退出Python，Windows父进程句柄监视覆盖渲染进程退出。只复用本机既有便携Python/PyTorch基础环境，可在运行设置改路径；独立模型和运行依赖准备工具为tools/prepare_model.py。无搜索服务依赖，无磁盘推理/缩略图缓存或视频副本。
+- 撤回：TASK-004新增的搜索插件4.7接线、后端native_shot_service、索引互斥及4.7适配已通过定点patch撤下，后端源码与原HEAD一致；原有经典片段分析沿用原入口。旧任务记录仅保留历史过程，当前交付以本项为准。
+- 验证：新插件JS语法、Python AST、manifest解析、UTF-8无BOM检查通过；两个既有真实样本通过标准输入同批识别，只有一次ready，两项均返回特写，进程正常退出。Edge无头浏览器仅静态渲染检查820×650浅色、640×560深色，未执行Eagle业务脚本；独立只读复核修正manifest图标为Eagle支持的PNG。未新增/运行测试套件。
+- 边界：尚需在Eagle开发者菜单导入新目录，宿主真实批量写标签及大文件夹完整性未实测；未修改真实素材标签/主题/索引。基础Python路径仍指向已有后端便携环境，模型本身不常驻。长视频/4K/VFR及识别准确率边界沿用新插件README。未提交、推送或额外打包。
+
+### TASK-20261106-004 — 比较视频标签模型并接回 MiniCPM-V 4.7
+
+- 状态：ready-for-human
+- 目标：恢复原生视频景别/运镜标签识别；用户明确准确率优先，并提出采用新发布的 MiniCPM-V 4.7。
+- 对比：在本机 RTX 3070 Ti Laptop 8GB 上，按固定清单对6段1.7～4.8秒动画素材真实推理并抽帧核对。MiniCPM 4.6（明确类别定义）平均4.14秒/段、峰值分配3897MiB；Qwen3-VL Embedding-2B 0.83秒/段、4415MiB，Reranker-2B完整13类判断6.07秒/段、4444MiB；MiniCPM 4.7-1B 2.97秒/段、3822MiB。耗时均不含加载，采样/提示词/运行库各按对应方案，属于实现方案比较；样本无人工真值，不能作为模型总体准确率或纯模型加速比。4.7手部特写正确，但人物中近景与腿部局部镜头仍有分歧/误判。
+- 修改：插件原分析入口改传 engine=minicpm，显示实际模型并保留确认写入整条素材。后端 native_shot_service 独立子进程加载4.7-1B，原始帧闭区间FFV1临时无损裁剪并计包核对；PyAV仅缓存采样帧，保留主/子帧顺序及重复；>32秒关闭子帧拼图并提示稀疏采样。严格JSON枚举、未知不生成标签、单帧不返回运镜；索引/重试与分析原子互斥，关闭门禁阻止新分析；异常/超时释放任务状态与临时目录。旧API省略engine仍走经典分析。
+- 安装：官方4.7-1B固定revision ad9bf379…，3.11GB权重及分词器SHA256核验通过；独立target运行库为Transformers5.22.1/tokenizers0.23.1/huggingface-hub1.31.0/safetensors0.8.0，原后端Transformers仍5.7.0。新增tools/prepare_minicpm47.py供新机器显式准备。5.18.0最低版本存在视频拼帧回归，改用5.22.1；旧5.18安装元数据的递归清理被执行策略拦截，实际导入5.22.1已核对。
+- 验证：新增服务函数以真实素材第6～35帧推理返回200、特写/固定镜头，含裁剪与冷加载16.57秒，结束后临时分析目录为空。修改JS语法、5份Python AST、两仓库diff及UTF-8无BOM检查通过；独立只读复核后修复了枚举猜测、单帧运镜、任务互斥、关闭竞态与视频解码顺序。按用户规则未新增或运行测试套件。
+- 边界：当前Eagle与5006未运行，宿主入口及真实标签写入待下次打开/重载验收；未改素材标签、主题或索引。长片段/4K/VFR质量未实测，VFR仍按平均帧率采样；其他消费者同时搜索可能争用显存并明确报错。未提交或推送。
+
+### TASK-20261106-003 — 发布插件与配套后端并核对 Claude 署名
+
+- 状态：ready-for-human
+- 目标：提交并推送当前改动到 GitHub，移除 Claude 协助者。
+- 范围：插件菜单对齐、九项检索整理扩展及本地已有的三个待推送提交；配套后端接续候选开头复核。发布目标为插件 master 与后端 main，本地 .claude/launch.json 不纳入提交。
+- 署名核对：GitHub 两仓库 collaborators、contributors 均仅有 zyc2pi；当前分支历史的作者、提交者及提交说明均无 Claude/Anthropic 署名，本轮无需再次改写历史。
+- 验证：修改的 12 份 JavaScript 语法检查、4 份 Python AST、两仓库 diff 与凭据模式检查通过。本次发布不运行测试套件，不启动服务或操作真实素材；功能验收边界沿用 TASK-20261106-002。
+
+### TASK-20261106-002 — 检索与整理九项扩展
+
+- 状态：ready-for-human
+- 目标：实现用户选定的样例管理、收录筛选、每素材展示限制、时序步骤、片段镜头分析、接续候选开头复核、索引覆盖清单、查询命中数筛选与片头参考。
+- 修改：exampleSearch 增反馈样例管理与0～1排除力度；search/warehouse 统一三个本地筛选，按原相似度选每素材前1/3/5项后排序，保存/导出沿用可见结果，筛选随会话和主题浏览位置保存。归属快照等待、失败重试与过期代次保护。时序步骤支持定位播放。新增 shotAnalysis 按需分析并经确认合并素材标签，保存后刷新标签。设置页按模型显示分页覆盖清单及 Eagle 定位。
+- 修改（接续）：新增片头区间参考；单独复核入口按原模型配置、按素材ID解析后的源重新初筛，最多复核前20个候选开头，保留原分数、失败项和其余候选，独立复核排序及主题编辑选项。后端 search_visual 增 continuation_review 能力、实际帧率探测、单次抽帧超时、候选阶段120秒预算、256项文件指纹缓存及复核重入保护。显式复核跳过普通搜索缓存。相关 README、AGENT 与模块契约同步。
+- 验证：修改 JS node --check、Python AST、两仓库 diff 检查通过。frameSearch/api/searchReliability 3个单元文件通过；Edge headless EXTENSIONS（新增，覆盖九项入口及标签保存刷新、已收录/未收录与可见保存范围）、FILTER、PREVIEW 分段通过。后端 test_frame_query/test_api_v1 共50项通过（本机直接导入链触发 PyArrow DLL 访问异常，预先导入 pyarrow 后运行通过，未修改环境）。1100px浅色、640px深色静态截图核对新增筛选对齐。
+- 复查修复：同库主题变化时归属快照沿用旧数据直至新快照就绪，归属更新重排后恢复浏览位置，避免归属筛选下主题写入清空选择并跳回顶部；搜索完成时归属读取失败只提示，不再作废结果。修改 JS node --check、searchReliability/searchIndexCache/ui/warehouseNavigation 单元及 EXTENSIONS、FILTER、RELATIONS 分段通过。
+- 边界：5006当前未运行，未启动真实后端或操作真实素材；真实 Eagle 操作、镜头分析质量与接续效果待验收。复核沿用现有全局模型生命周期，并发切换模型/维度可能报候选失败，可重试；取消只停止等待。保留此前菜单对齐修改与 .claude，未提交或推送。
+
+### TASK-20261106-001 — 菜单选项对齐
+
+- 状态：ready-for-human
+- 目标：检查并修正前端菜单选项对齐问题。
+- 修改：仅调整 style.css 的相关规则。「显示」的预览方式/排序改用统一 56px 标签列；新搜索阈值滑条与其余筛选控件左对齐；「主题管理」「整理所选」（含结果右键菜单）的标题与选项文字统一横向内边距。同步 ui-preview 契约。
+- 验证：Edge 无头浏览器加载实际 HTML/CSS（不执行业务脚本）检查菜单截图及元素坐标，确认两项显示下拉框同宽同起点、六个筛选控件左边缘一致、两个操作菜单标题和选项文字对齐；核对 1100px 浅色及 640px 深色显示菜单。git diff --check 通过。
+- 边界：按用户规则未新增、修改或运行测试用例/套件；未在真实 Eagle 中重载验收，未操作真实库、后端或个人配置，未提交或推送。
+
+### TASK-20261105-008 — 预览区「找接续画面」
+
+- 状态：ready-for-human
+- 目标：用户提出在预览中取片段最后几帧或一段画面，找可以衔接的相似镜头。
+- 方案：经用户选择，取帧范围两种都提供（片段结尾 / 播放头之前，0.2～10 秒，默认结尾 1 秒），并接受这一版只按画面内容匹配（CLIP 类图像向量不含运动方向/速度，动作匹配需视频模型，另行授权）。
+- 修改：预览区「以当前帧找相似」旁新增「找接续画面」及 ▾ 取帧设置下拉（与「⋯」共用 fixed 定位与关闭逻辑）。FrameSearch.continuation 以 video_path+起止原始帧发视觉检索，复用后端已有的区间采样、均值池化及「只排除重叠自身镜头」，聚合固定 max；查询参考区显示区间末帧和时间段。新增 Config.continuationMode / continuationSeconds，PreviewPlayer.sourceFrameAt 与 Search.getPreviewSourceFrame 读取播放头源帧。后端未改。README、AGENT.md、docs/contracts/search.md、ui-preview.md 同步；frameSearch.test 补 Config/style 桩及区间计算、两种模式请求和无预览报错用例。
+- 验证：全部 JS node --check 与 32 个单元测试通过；Edge headless PREVIEW、LAYOUT、SETTINGS 分段及完整默认 warehouse.smoke.js 通过，截图核对 1100px 预览区按钮排布。
+- 边界：未在真实 Eagle 与真实素材上验收接续效果；下拉菜单展开样式未截图核对。未提交或推送。
+
+### TASK-20261105-007 — 清理仓库目录多余文件
+
+- 状态：ready-for-human
+- 目标：清理根目录无用文件与不属于插件仓库的测试。
+- 修改：旧版界面反馈截图（03f1377a-….png）、7 月旧打包产物 视频语义搜索.eagleplugin、旧格式 saves/（9 个存档已全部记入仓库 imported，确认迁移完成）移入回收站。8 个 2026-09～10 的 REVIEW/UPDATE/SOLUTION/WAREHOUSE-REVIEW 报告 git mv 至 docs/history/，README、ROADMAP、AGENT.md 及报告内相对链接同步。删除 tests/backendPackage.smoke.js（只测后端仓库的配置加载器，应属后端）。保留 searchSecurity.smoke.js、warehouse.benchmark.js（可运行且被文档引用）。
+- 验证：删除前 backendPackage.smoke 与 warehouse.benchmark 均可运行；改动后检查链接目标存在、git diff --check。
+- 边界：未提交或推送；.claude/launch.json 为本地预览配置，未动。
+
+### TASK-20261105-006 — 仓库按全部/分类批量更新主题
+
+- 状态：ready-for-human
+- 目标：仓库「全部主题」一键全部更新，选中分类时一键更新该分类（含子分类）的全部主题。
+- 修改：仓库工具栏新增 `#warehouse-update-all`，随分类筛选切换「全部更新」/「更新该分类全部主题」，服务离线、建索引或已有搜索/更新/保存时禁用。warehouseUpdates 抽出 `computeUpdate` 供单主题与批量共用；`batchUpdate` 串行重放并显示 n/m，可停止，算完后列出有变化的主题勾选，一次「应用所选」逐个 `replace`（各自版本校验与原子提交），失败不中断其余，结束汇总成功/无变化/失败/跳过/未写入/未计算。交互方式（先汇总再一次确认）经用户选择。范围按分类不受名称查找与常用筛选影响；缺搜索条件的旧主题跳过。README、docs/contracts/warehouse.md、AGENT.md 同步；smoke 新增 WAREHOUSE_BATCH_ONLY 分段（范围含子分类、确认前不写入、只写勾选、版本冲突、停止不写入、离线禁用）。
+- 验证：全部 JS node --check 与 32 个单元测试通过（indexRetry 测试桩无 Warehouse，plugin 调用加存在判断）；Edge headless 的 BATCH、CATEGORY、SELECTION、SETTINGS、LAYOUT、THEME、COLLECTION 分段及完整默认 warehouse.smoke.js 通过。
+- 边界：需在 Eagle 中重载插件，用真实主题验收批量耗时与结果；未提交或推送。
+
+### TASK-20261105-005 — 「在 Eagle 中定位」拆为两个入口
+
+- 状态：ready-for-human
+- 目标：解决定位后文件夹视图停在顶部、需手动翻找素材的问题。
+- 背景：Eagle 插件 API 只有 folder.open、item.select、item.open，没有文件夹视图内滚动到素材的接口；选中后右侧详情会变，但列表不滚动。
+- 修改：预览区次要操作改为「在全部中显示」（新增 Bridge.revealInAll，调用 eagle.item.open 后 app.show，由 Eagle 原生滚到素材，会离开当前文件夹）与「打开所在文件夹」（保留 locateInEagle 原逻辑，悬停提示说明不会自动滚动）。两者在素材不在库时禁用，失败弹出提示。重复检测的「在 Eagle 中选中」不变。README、AGENT.md、docs/contracts/ui-preview.md 同步。
+- 验证：全部 JS node --check 与 32 个单元测试通过；Edge headless PREVIEW、LAYOUT smoke 分段通过。
+- 边界：本会话没有电脑操控工具，未在真实 Eagle 中实测；item.open 是否在当前 Eagle 版本中滚到素材、是否保留文件夹上下文，需重载插件后人工确认。未提交或推送。
+
+### TASK-20261105-005 — 筛选弹层与设置弹窗紧凑排布
+
+- 状态：ready-for-human
+- 目标：用户反馈筛选和设置空隙过多，改为更紧凑的排布。
+- 修改：筛选弹层各分区改为两列网格（左侧短标签、右侧控件），「素材加入时间」简为「加入时间」，评分下拉补标签，片段时长上下限合并为一行「[≥] – [≤] 秒」，自定义日期放入控件列，空提示/错误不占行距。设置弹窗（仅 #settings-form）改为标签在左、控件在右，数字框定宽，成对字段逐行排列，提示文字紧贴上一项、字号缩小，分组内边距与行距收紧；640px 以下回到上下排列。只改 index.html 结构顺序与 style.css，ID 与事件不变。
+- 验证：ui.test 通过；Edge headless 的 FILTER、SETTINGS、LAYOUT、THEME、SCOPE、RELATIONS 分段及完整默认 warehouse.smoke.js 通过；本地静态页截图核对设置弹窗、主题/新搜索两种筛选弹层（含自定义日期）。
+- 边界：需在 Eagle 中重载插件验收；未提交或推送。
+
+### TASK-20261105-004 — 预览区操作分层改版
+
+- 状态：ready-for-human
+- 目标：按用户逐项确认的方案整理预览区右侧，突出找相似，收纳偶尔使用的操作。
+- 修改：「以当前帧找相似」改为唯一蓝色主按钮（离线/索引中照旧禁用变灰）；新增「更多这类／不要这类」，只作用于当前预览片段，不改动选择（非反馈结果时「更多这类」以该片段新开反馈检索，「不要这类」仅在反馈结果出现）。「在 Eagle 中定位」「当前帧设为封面」（仅主题）「添加标签」「排除所在子文件夹」先试「⋯」菜单，用户看后要求铺开，改为一行轻量次要按钮（淡阴影描边），「收起」在该行最右端（顶部预览中位于右下角）；随后按用户要求在该行加「⋯」菜单，收纳设为封面及「整理所选」中的添加到主题、从主题移除、调整评分（仅主题）、添加到新文件夹、导出为时间线、评测标记（仅评测模式），均只作用于当前预览片段且不清除选择；「排除所在子文件夹」改名「排除该子文件夹」；右下角按钮改名「收起预览」，浅蓝底蓝字、字号略大以便连续查看时找到；「添加标签」随后也收进「⋯」。最终按用户要求调整轻重：「以当前帧找相似」去掉实心蓝，与「更多这类」及下方操作行同为白底淡阴影按钮，「收起预览」改为预览区唯一实心蓝按钮。ManualAdd 新增 openFor、editScores 可传片段，EvalRecorder.judge 可传片段；manualAdd.test 注入点同步。逐帧改为箭头图标；快捷键说明改为悬停提示；顶部预览各行不再被压缩，空间不足时滚动；无标签时隐藏标签区；顶部预览新增相似度/人工评分与所属主题胶囊。ExampleSearch.feedback、openOrganize、排除子文件夹改为可传入目标片段。smoke 中封面按钮可见性断言改为按新位置判断。README 与 docs/contracts/ui-preview.md 同步。
+- 验证：全部 JS node --check 与 32 个单元测试通过；Edge headless 完整默认 warehouse.smoke.js 通过，PREVIEW/LAYOUT/SELECTION/THEME/FILTER/DRAG 分段通过；临时脚本截图核对顶部预览与右侧详情两种布局、深浅色。
+- 边界：需在 Eagle 中重载插件验收；预览区「更多这类／不要这类」、添加标签及排除文件夹的真实检索效果未在真实库上验证。未提交或推送。
+
+### TASK-20261105-003 — 组合检索、索引管理、TransNetV2、评测工具与结构整理
+
+- 状态：ready-for-human
+- 目标：按用户要求实现复查建议中除美学评分外的全部功能与优化。
+- 修改（插件）：运镜/景别快捷筛选按钮；搜索前 AI 改写预览（precomputed_plan 随 recipe 保存）；正负样本反馈检索（feedback 检索种类，整理所选菜单三入口）；时序组合查询（`A → B` 语法与「时序」对话框，sequence 检索种类）；后台自动检查新素材（开窗/索引完成后探测，左栏 +N，搜索开始即中止）；设置页索引管理；TransNetV2 镜头切分选项及能力检查；评测记录模式、评测汇总与性能自检。新增 aiPlanReview / exampleSearch / evalRecorder / settingsPanel 模块，设置页改为声明式字段表，plugin.js 1503→1313 行。AGENT.md 契约按模块原样迁至 docs/contracts/（逐行核对无遗漏）。smoke 搜索计数与已移除列表计数改为从夹具推导，夹具内关闭后台自动检查。
+- 修改（后端）：`/api/v1/search_feedback`、`/api/v1/search_sequence`（scene_query_service）、`/api/v1/index/stats`、`/api/v1/index/trash`（index_admin，移入 indexes/.trash）；`shot_detection=transnetv2` 索引选项（transnet_shots + 原样引入的 MIT 模型代码，失败回退余弦）；health 新增 index_admin/search_feedback/search_sequence/transnetv2_shots；`.` 开头目录不视为模型目录；tools/prepare_transnetv2.py。经用户同意下载 TransNetV2 权重到 models/transnetv2（HF Sn4kehead/TransNetV2@db6ceab，SHA256 与 LFS 记录一致，models/ 已 gitignore）。
+- 验证：插件全部 JS node --check、32 个单元测试文件通过；完整默认 warehouse.smoke.js（Edge headless）全程通过，另跑设置/筛选/布局/范围等分段。后端全量 unittest 通过（含新增 test_scene_query、test_transnet_shots）；TransNetV2 在合成 3 镜头视频上 CUDA 2.2 秒切出正确边界（帧 100、175）。
+- 边界：未重启 5006，后端新接口需在设置中「重启搜索服务」后生效；未在真实 Eagle 宿主及真实素材上验收新入口、反馈/时序检索质量、TransNetV2 真实切分质量与耗时、自动检查的后台负载。评测基线仍需人工标注。新提交前已先提交上一轮验收改动（91a8fc8）；本轮未提交或推送。
+
+### TASK-20261105-002 — 修复 API 单元及完整 smoke 的过期夹具
+
+- 状态：ready-for-human
+- 目标：解决 api.test 的能力声明缺失与完整 smoke 连续收录中断，完成相关回归。
+- 修改：api 测试桩声明 library_prune，并验证缺少能力时拒绝提交全库索引。indexRetry 桩补 document.addEventListener，适配窗口隐藏监听。连续收录不再强点隐藏的取消选择按钮，显式清空并核对选择数量，避免误选第三个片段导致评分不全；增加独立 COLLECTION 分段与失败时的收录状态诊断。历史恢复及复制主题分段各自准备非空搜索结果，避免跨段空状态生成无效夹具；后续导航按名称查找目标，备份操作先展开维护区。未修改产品逻辑或放宽原有收录校验。
+- 验证：32 个单元测试文件全部通过；Edge headless 的 COLLECTION 分段与完整默认 warehouse.smoke.js 全部通过，后者已跑完原先中断之后的历史恢复、复制、组合筛选、导航及备份导入导出。修改脚本 node --check、git diff --check 与 UTF-8 无 BOM 检查通过。
+- 边界：使用 Edge 无头浏览器及隔离夹具，未操作真实 Eagle、素材库或后端。保留原有工作区修改，未提交或推送。
+
+### TASK-20261105-001 — 修复快速重开及磁盘缓存孤儿文件
+
+- 状态：ready-for-human
+- 目标：修复本轮代码审查发现的开窗去重遗漏和缓存容量管理漏洞。
+- 修改：开窗去重依据初始化前是否已收到宿主显示事件，隐藏窗口即取消待跳过标记，移除 1.5 秒时间窗。磁盘缓存初始化时只扫描本目录的普通哈希命名图片，删除无索引引用的孤儿文件，覆盖索引损坏、丢失及异常退出情况；不递归或删除其他类型文件。
+- 备注：plugin.js、thumbDiskCache.js 的 node --check 与 git diff --check 通过；静态核对已收到显示事件后的初始化重放、未收到事件时的一次去重及隐藏后取消去重分支，并核对孤儿清理仅匹配当前目录的普通哈希图片。按用户规则不新增、修改或运行测试用例/套件，未操作真实 Eagle 或缓存，宿主行为尚待重载验收。保留原有工作区修改，未提交或推送。
+
+### TASK-20261105-001 — 管理分类改为即时保存，范围树记住展开，全局细滚动条
+
+- 状态：ready-for-human
+- 目标：修正管理分类弹窗的混乱交互；搜索范围弹窗记住文件夹展开状态；全部滚动条改细。
+- 修改：管理分类改为「名称 | 上级分类 | 删除」三列对齐，层级用名称缩进；名称回车/失焦保存、Esc 还原，改上级立即移动，去掉保存按钮；失败显示错误并回滚输入。修复在分类名称框回车会触发新建表单提交的问题。新建改为列表下方单行（名称+上级+新建），底部只留「完成」；删除二次确认文案缩短为「确认删除」。范围树展开状态按素材库存 localStorage，读写失败忽略。左栏 6px 滚动条样式提升为全局。
+- 验证：plugin.js、warehouse.js node --check 通过；CATEGORY、SCOPE、SETTINGS、LAYOUT smoke 分段通过；临时脚本复用 smoke 夹具验证新建/回车改名不新建/Esc 还原/改上级/重名回滚/删除确认及范围树重开保持展开，并截图检查。单元测试除 api.test（已知）与 indexRetry.test 外通过；后者因工作区已有未提交的 plugin.js visibilitychange 改动在测试桩中缺 addEventListener，与本任务无关，未处理。
+- 边界：需重载 Eagle 插件验收；未操作真实库，未提交或推送。
+
+### TASK-20261104-008 — 预览图缓存持久保存
+
+- 状态：ready-for-human
+- 目标：在用户设置的缓存上限内长期保存已看过的预览图，下次打开插件更快显示。
+- 修改：新增 js/thumbDiskCache.js 作为 ThumbLoader 第二层，写入插件目录 cache/thumbnails（已 gitignore）。键为规范化视频路径+帧号，不含服务地址；记录 Eagle 素材 size:lastModified，指纹变化即失效重取。沿用「最多缓存张数 / 缓存上限 MB」，磁盘按实际文件字节 LRU 淘汰，任一为 0 清空停用；索引去抖原子保存，卸载/隐藏时同步落盘，损坏索引从空开始。内存未命中先读磁盘再请求服务，成功解码后写入；全库清理只删除已不在库中的视频的磁盘预览图。缺少 fs/Buffer 能力（浏览器测试环境）时自动停用。设置说明、README、AGENT.md 同步。
+- 验证：修改脚本 node --check 通过；临时目录内实测写入/读取、路径大小写与端口无关、模拟重启后仍命中、素材变化失效、张数上限淘汰最旧、清理删除文件、损坏索引容错、上限为 0 清空。thumbnailLoader、searchReliability、searchIndexCache、ui、reliability 单元测试及 SETTINGS、PREVIEW、LAYOUT 浏览器分段通过。
+- 边界：需重载 Eagle 插件，浏览一次后再重开验收实际提速；未操作真实库或后端，未提交或推送。
+
+### TASK-20261104-007 — 拆分 search.js 预览播放器模块
+
+- 状态：ready-for-human
+- 目标：把悬停播放与预览面板的媒体状态机从 search.js 拆为独立模块，行为不变。
+- 修改：新增 js/previewPlayer.js（`PreviewPlayer.create(el, { previewStartFrame })`），原样迁移悬停播放、同源接管、定位、停滞检测/单次重载、缓冲提示、代次保护、逐帧与截图代次检查；与 Search 共享同一 `el` 对象，接管后替换的 `el.previewVideo` 双方一致。Search 保留 openPreview/closePreview 的详情、高亮、滚动及事件派发，媒体部分改调 prepare/start/close/teardown，对外接口与 DOM id 不变；迁移代码与原文逐行比对一致。index.html 在 search.js 前加载新模块，search.js 约 72KB→62KB。同时修正 TASK-006 的 showPlugin 去重：原 1.5 秒时间窗会吞掉快速关闭重开的范围重置（SESSION_SCOPE 分段复现），改为只跳过初始化后紧随的一次宿主显示事件。
+- 测试：经用户同意，searchReliability / searchIndexCache / thumbnailLoader / searchSecurity 在 search.js 前加载 previewPlayer.js，ui.test 合并两文件检查，注入的 hover 改为 player.hover。另修已有失败：两个测试桩补 `style`（TASK-004 缩略图隐藏引入），searchSecurity 预览文本断言改为现行的起止时间显示；均先在 HEAD 临时 worktree 中确认拆分前即以相同错误失败。
+- 验证：全部 JS node --check 通过；单元测试 31/32 通过，api.test 因 library_prune 能力桩缺失在 HEAD 上同样失败，未处理。Edge headless 下 PREVIEW、DRAG、RELATIONS、SELECTION、LAYOUT、THEME、FILTER、SETTINGS、CATEGORY、SESSION_SCOPE、SCOPE 共 11 个分段通过，searchSecurity smoke 通过；默认整段 smoke 停在与拆分前相同的连续收录分段。
+- 边界：Eagle 宿主内悬停播放、双击接管、停帧恢复与逐帧需重载插件验收；未操作宿主、真实库或后端，未提交或推送。
+
+### TASK-20261104-006 — 复查 bug 修复、时间线导出、新素材检查与全库索引确认
+
+- 状态：ready-for-human
+- 目标：处理整体复查列出的 bug 与功能建议。
+- 修改：全库索引提交前核对清单——只读预演主题清理，清单骤减（为 0 或少于上次 70%）、将清理主题片段或 Ctrl+I 触发时弹窗确认，自动索引骤减直接跳过，完成后清理再次校验清单。快捷键弹窗打开时只响应 Esc，仓库改为 Ctrl+B，Ctrl+K 在主题/仓库页先回新搜索。showPlugin 只跳过初始化后紧随的一次宿主显示事件（TASK-007 修正）；窗口尺寸记录最大化状态、最大化时保留普通尺寸，宿主接口 3 秒超时。新增 timelineExport.js 导出 FCP7 XML（所选/全部），仓库「检查新素材」只在主题更新后加入的视频内按原条件探测，结果仅展示并可进入原更新预览。新增 Dom.confirm。历史任务原样移至 TASKS-ARCHIVE.md。
+- 未改：排除词已由后端 `-词` 语法支持（embedding_model `_split_negative_terms`），复查建议有误，不重复实现。search.js 预览播放器拆分需同步改写以源码注入方式加载的单元测试并做宿主验收，另行处理。
+- 验证：全部 JS 与 smoke 脚本 node --check、diff、UTF-8 无 BOM 检查通过；XML 生成器独立运行核对盘符/中文路径编码、NTSC 帧率、包含帧换算与转义。默认整段 smoke（Edge headless，NODE_PATH 借用 @playwright/mcp）修正过期用例后依次通过搜索/整理/保存、主题移除、人工收录、仓库可用性及整理功能分段（含新增导出按钮的菜单断言），停在连续收录分段「添加到主题」提交按钮未启用，属同类历史漂移，未继续修。修正项：全库请求 73/本地显示 72、阈值为本地筛选、无选中时整理入口隐藏、打开主题直接恢复位置、空搜索页夹具补 recipe/重新搜索。按用户规则未运行单元测试套件。
+- 边界：全库确认、检查新素材、时间线导入 PR/DaVinci、窗口最大化恢复及 Ctrl+B 均需在真实 Eagle 与剪辑软件中验收；未操作宿主、真实库、索引或后端，保留本地截图，未提交或推送。
+
+### TASK-20261104-005 — 窗口尺寸记忆与 AI 安装指引
+
+- 状态：ready-for-human
+- 目标：下次打开插件时沿用上次窗口宽高，并向安装者说明原项目环境、配套后端和插件的关系，提供可复制给 AI 的安装指令。
+- 修改：LayoutPanels 保存原生窗口 outerWidth/outerHeight，拖动调窗防抖保存，隐藏和卸载时补存；初始化通过 Eagle window.setSize 恢复，并按当前屏幕可用尺寸限界，兼容 manifest 的 800×560 最小尺寸。README 新增环境复用说明与 AI 辅助安装，列出两个配套仓库和原项目、依赖检查及 health 验收条件。
+- 验证：layoutPanels.js 的 node --check、diff 与 UTF-8 无 BOM 检查通过；核对 Eagle 官方 setSize(width,height) 接口。按用户规则未新增、修改或运行测试用例/套件。用户停止电脑操作后，未继续窗口关闭重开的实机验证。
+- 边界：尺寸记忆按整个插件窗口实现，安装指引随源码发布；本次不额外生成分发包，保留本地截图及个人运行数据。
+
+### TASK-20261104-004 — 修复开窗缩略图失败及收细左栏滚动条
+
+- 状态：ready-for-human
+- 目标：修复用户截图中全部缩略图破图、服务停在加载状态的问题，并降低左侧滚动条的视觉存在感。
+- 原因：真实宿主控制台确认 onPluginShow 早于 onPluginCreate，范围重置调用 Search.render 时结果 DOM 尚未绑定，异常中断后续服务连接；图片在服务离线时失败后也没有重连重试。普通重载还可能复用宿主旧脚本缓存。
+- 修改：插件就绪前暂存显示事件，初始化完成后重放；可见窗口重载也主动进入连接流程。缩略图使用 WeakMap 保存失败请求，服务恢复后重新排队，保留懒加载与六并发，加载/失败时隐藏破图图标和溢出替代文字。左栏滚动条改为 6px、透明轨道、低对比圆角滑块，悬停增强并去掉箭头。
+- 验证：两个修改脚本 node --check、diff 检查通过；真实 Eagle 窗口清除本次旧资源缓存后重载，确认服务 health.success=true、模型已加载、绑定当前 Eagle 主进程；重新打开原有主题，首屏缩略图正常显示，预览图请求返回 200，左栏显示细滚动条。开发工具临时停用缓存选项已恢复并关闭工具。按用户规则未新增、修改或运行测试用例/套件。
+- 边界：仅浏览已有主题与重载插件，未搜索、建索引或改写真实主题/素材；搜索服务由插件正常拉起并随 Eagle 生命周期运行。本修复随当前发布一并提交。
+
+### TASK-20261104-003 — 发布插件与配套后端，整理项目致谢及历史署名
+
+- 状态：ready-for-human
+- 目标：按用户要求发布当前插件和配套后端，项目介绍首句感谢原项目及作者；用户明确同意移除历史工具共同作者署名并更新远程默认分支。
+- 范围：插件本轮源码、已有验证脚本、说明及 8 个新增前端模块；后端全库失效清理、Eagle 生命周期及配套说明和依赖。两侧 README 首句链接 TuanAMV/Auto-scenes-extraction 及作者 TuanAMV。排除本地 UUID 截图、个人配置、日志、真实库/主题/索引、模型及打包产物。
+- 发布前核对：fetch 后插件 master 与 origin/master 均为 c529d7d，后端 main 与 origin/main 均为 e38e1ad，均无落后或待推送提交；候选文件凭据模式扫描、diff 检查通过。29 个修改/新增 JavaScript 文件 node --check、6 份 Python AST 语法检查通过；本次未新增、修改或运行测试用例/套件。
+- 历史处理：仅移除工具共同作者提交尾注，保持全部提交的代码树、父子结构、作者、提交者、时间及其余说明；在本地 Git 元数据保留原分支备份，用精确旧远程提交的 force-with-lease 更新两个既有默认分支。提交哈希随父提交变化，GitHub 协作者权限保持当前用户。
+- 边界：发布前的真实 Eagle 宿主及数据验收边界见对应任务记录。本次发布操作不启动服务或清理真实数据。
+
+### TASK-20261104-002 — 界面改为 Eagle 浅色风格与线性图标
+
+- 状态：ready-for-human
+- 目标：用户认为界面不够精致，选定“Eagle 原生风、浅色为主”方向换皮，功能与布局不变。
+- 修改：仅 style.css 与 warehouseNavigation.js 一行。
+  - 浅色：内容区纯白，侧栏/详情浅灰（--bg-side），按钮、输入框、菜单改为无边框填充；结果栏操作改为悬停才显底色的幽灵按钮；菜单、弹窗、提示用柔和阴影外圈代替边框。
+  - 卡片：结果与仓库卡片去掉边框、阴影和上浮，画面圆角，选中显示蓝色光环加浅蓝底；标签改为填充胶囊。
+  - 图标：⚙ ☆ ★ ▦ ▫ ▾ ＋ ▧ 等字符改用 CSS 遮罩线性图标，搜索框内加放大镜、筛选按钮加图标；常用主题显示黄色实心星，导航主题行新增 data-favorite 供样式区分。
+  - 去掉背景色过渡动画，避免切换主题时控件渐变。
+  - 夜间配色保持 TASK-20261027-016 的参考图深灰，仅补新变量。
+- 验证：ui.test 通过；以 Edge 运行 12 项分段 smoke 全部通过（含并行会话的测试修复）；临时页面查看 1100px 浅色结果页、仓库页及夜间截图。
+- 边界：并行会话同时在本目录修改 HTML/JS，本任务刻意只改样式以避免冲突。需重载 Eagle 插件验收；未提交或推送。
+
+### TASK-20261104-001 — 全库索引同步清理失效素材
+
+- 状态：ready-for-human
+- 目标：执行全库索引后清理当前库各模型索引、缓存和有效主题中的已删除素材；用户明确保留回收站和历史备份，并允许重置其他库共用的可重建预览缓存。
+- 修改：后端在同一串行索引任务内清理当前库各模型/维度的 v2 Lance 场景及跳过、失败清单，索引读取异常显式失败；重置哈希命名的预览图与临时预览片段，v2 任务不再清空整个 temp，帧提取失败也释放本次临时目录。任务记录保留全库清理及失败重试语义，新增 library_prune 能力校验。插件成功终态按新鲜 Eagle 素材清单清理有效主题的 matches、removedMatches、refinement 候选、newKeys 和来源引用，移动素材优先按 ID 更新路径，保留人工评分、审阅及独立封面图片；同步当前搜索、返回会话、缩略图、归属和撤销状态。主题统一指纹锁/原子提交、递增版本，切库时拒绝提交，本次写入跳过历史淘汰；跨库导入快照及只读旧索引保留。
+- 验证：修改的 9 个 JavaScript 脚本 node --check、4 份 Python AST 语法检查及两仓库 diff 检查通过；临时启动 5006 后 health 返回 success=true、library_prune=true、模型已加载，因 Eagle 未运行，检查后通过认证 shutdown 关闭本次进程。按用户协作规则未新增、修改或运行测试用例/套件。
+- 边界：需重载/重新打开 Eagle 插件后执行全库索引，尚未操作真实素材、索引或主题进行清理验收。完整库模式（含已有自动全库入口及重建）沿用清理语义，局部索引及局部失败重试不把子集用于删除判断。Lance 历史版本和仓库不可变资源继续供历史恢复使用，本次清理不执行物理压缩。保留既有工作区修改，未提交或推送。
+
+### TASK-20261103-002 — 修复既有失败测试与组合筛选防抖失效
+
+- 状态：ready-for-human
+- 目标：逐项核对并修复所列 6 个单元失败、SESSION_SCOPE / SCOPE / RELATIONS 及 LAYOUT 后半段，保留原已通过的 8 个分段。
+- 过期测试：api 仍要求已移除的 use_dedup，改查两个去重字段均省略；indexRetry 配置桩补 scopeExcludeFolderIds；manualAdd 补真实 categoryTree；searchIndexCache 补真实 SearchRecipe.options；searchReliability 补持久的阈值 DOM、真实 options 和 writeTime 桩；warehouseNavigation 补导航协作桩。SESSION_SCOPE / SCOPE 改查全库请求不携带路径、当前范围本地筛选正确，保留搜索配方的额外排除断言。
+- 产品缺陷：rememberTopicPosition 在失焦或滚动保存浏览位置时清除 sceneQueryTimer，可能取消尚未应用的输入。取消筛选计时器改放实际导航入口，保存浏览位置只读状态；已有组合筛选 smoke 补显式失焦复现，RELATIONS / LAYOUT 恢复通过。
+- 验证：拆分前后均以 Edge headless 跑通 THEME、FILTER、PREVIEW、DRAG、SETTINGS、SELECTION、CATEGORY、RESULT_SELECTION、SESSION_SCOPE、SCOPE、RELATIONS、LAYOUT 共 12 个分段；最终 32 个单元测试文件、66 个 JS 的 node --check、diff 与 UTF-8 无 BOM 检查通过。使用指定 NODE_PATH，无新增测试文件。
+- 边界：额外尝试默认整段 smoke，仍停在原始候选数的旧断言（预期 72、全库实际 73），未扩修整个默认长流程；本记录的通过结论限定上述单元和分段。真实 Eagle 宿主尚待重载验收；本任务未操作后端、个人配置或真实素材库，保留既有及同期工作区修改，未提交或推送。
+
+### TASK-20261103-003 — 按职责拆分 warehouse.js
+
+- 状态：ready-for-human
+- 目标：沿用全局 IIFE 与 index.html 加载方式，拆分仓库界面职责并保持既有 Warehouse 接口、DOM id 和操作语义。
+- 修改：新增 warehouseCards（卡片/列表、分页缩略图、框选与右键批量管理）、warehouseCategories（分类选择与最近使用）、warehouseEditor（表单草稿、条件回填与提交）、warehouseUpdates（变化预览、历史恢复与副本）、warehouseRecovery（备份/回收站与仓库包操作）。warehouse.js 从约 2090 行降至约 930 行，保留主题加载、浏览恢复、片段整理、分类管理和库/导航代次协调，并保留同期新增的素材清理入口。列表和编辑状态分别由对应模块持有，写入后的数据刷新通过回调同步。
+- 接线：5 个新文件先于 warehouse.js 加入 index.html；直接 vm 加载的导航单元同步加载子模块。smoke 主入口继续读取 index.html 清单，两个独立偏好窗口同步加载仓库依赖，并只为导航协作提供隔离桩。AGENT.md 文件地图同步更新。
+- 验证：最终 66 个 JS 语法检查、32 个单元测试文件及上述全部 12 个 smoke 分段通过。回归中补回片段移除列表共用的分页常量；通过现有 helper 在内存中独立运行更新/历史恢复、副本、偏好初始化、备份导入导出，覆盖取消、写失败重试、版本冲突及切库保护。备份操作按当前折叠区入口展开后验证。代码审查及 diff 检查完成。
+- 边界：默认整段 smoke 的旧计数断言和真实 Eagle 宿主验收范围见上一任务；未新增测试文件或构建步骤。本任务未操作后端、个人配置或真实素材库，保留既有及同期工作区修改，未提交或推送。
+
+### TASK-20261103-001 — 前端整体重构：清理、样式规范、布局与模块拆分
+
+- 状态：ready-for-human
+- 目标：保持现有风格，整体整理前端：清理遗留代码，统一样式变量，收敛布局与入口，拆分 plugin.js。
+- 修改：删除未加载的 topicReview.js、search.js 临时播放诊断（不再写 %TEMP% 日志）及无调用的 debounce/throttle；新增 dom.js（esc/toast/h 构建与 LazyLoad）、layoutPanels.js、libraryTools.js，plugin.js 由约 1590 行降至约 1280 行。style.css 按变量/组件/框架/模块/响应式重写，统一字号、间距、圆角、控件 32/28px、阴影与层级，补上未定义的 --bg-alt，浅色下未索引提示改用可读的 --warn-text，断点收敛为 900/640/480，弹窗统一内边距并吸底操作栏。旧工具栏拆除：服务状态、索引、管理分类、备份、设置移入左栏底部，顶栏合并搜索框/主题标题与筛选，删除顶部及仓库页重复入口；未打开预览时收起素材详情，结果卡片最小宽 180px；无选中时隐藏「整理所选」。保留全部业务 ID 与事件语义。
+- 测试：经用户同意同步更新测试。ui/indexRetry/thumbnailLoader 跟随新文件与布局；smoke 脚本清单改为读取 index.html（原清单漏 warehouseNavigation），初始化后回到新搜索，更新旧布局相邻与宽度断言，修正 Esc 右键菜单的时序竞争。
+- 验证：全部 JS node --check 通过；单元测试与改前基线一致（api、indexRetry、manualAdd、searchIndexCache、searchReliability、warehouseNavigation 6 个改前即失败，报错相同，未处理）。借用 @playwright/mcp 内置 playwright 以 Edge 运行分段 smoke：主题、筛选、预览、拖拽、设置、仓库框选、分类、结果选择 8 项通过（改前 7 项）；布局项的紧凑布局部分通过，随后与 RELATIONS、SESSION_SCOPE、SCOPE 一样停在改前已有的失败点。另以示例数据查看 1100px 深浅色、主题页与仓库页截图。
+- 边界：需重载 Eagle 插件验收真实宿主；完整 smoke 与上述 3 项分段失败为原有问题，未修复。未改后端、个人配置、真实库或主题，保留既有工作区修改，未提交或推送。
 
 ### TASK-20261031-001 — 结果内继续搜索与新旧分数权重
 

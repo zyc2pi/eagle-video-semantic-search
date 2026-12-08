@@ -6,6 +6,7 @@ config.json*.bak
 .env
 .env.*
 !.env.example
+projects/
 
 # 运行时产物
 service.log
@@ -19,3 +20,6 @@ evaluation/
 *.eagleplugin
 
 node_modules/
+
+# 界面修改前的本地备份
+.ui-backup/

@@ -26,7 +26,9 @@ Eagle（素材管理软件）的窗口插件，提供视频的语义检索：中
 | `js/api.js` | 5006 `/api/v1/*` 客户端封装；搜索请求里聚合设置页的全部参数；含 AI 计划、反馈/时序检索、索引统计/回收 |
 | `js/eagleBridge.js` | Eagle API 桥：filePath↔item 映射、文件夹树/递归、定位（folder.open+select）、找/建文件夹 |
 | `js/indexer.js` | 建索引：收集视频 → POST /index → 轮询 /index/status（服务端队列）|
-| `js/search.js` | 结果渲染核心：分批渲染+缩略图限流(6并发)、分组/排序/过滤视图、运镜/景别快捷筛选、右侧预览面板及详情、勾选；所有检索种类（text/visual/hybrid/feedback/sequence）经 runCaptured/requestRecipe，完成时派发 `search-complete`；媒体播放交给 PreviewPlayer |
+| `js/search.js` | 结果渲染核心：分批渲染、分组/排序/过滤视图、运镜/景别快捷筛选、右侧预览面板及详情、勾选；所有检索种类（text/visual/hybrid/feedback/sequence）经 runCaptured/requestRecipe，完成时派发 `search-complete`；媒体播放交给 PreviewPlayer |
+| `js/thumbLoader.js` / `js/fileDedup.js` | 六并发缩略图队列、缓存与异步媒体指纹校验 |
+| `js/previewInspector.js` / `js/scopeController.js` | 预览详情和标签、文件夹选择与实时跟随 |
 | `js/thumbDiskCache.js` | 预览图磁盘缓存（ThumbLoader 第二层）：插件目录 `cache/thumbnails`，键为规范化视频路径+帧号，记录素材 size:lastModified 指纹，沿用缓存张数/MB 上限按文件字节 LRU 淘汰；缺少 fs/Buffer 能力时自动停用 |
 | `js/previewPlayer.js` | `PreviewPlayer.create(el, …)`：悬停小窗播放、预览面板原视频接管/定位/停滞恢复/逐帧与截图代次；与 Search 共用同一个 `el`，接管时替换 `el.previewVideo`；须先于 search.js 加载 |
 | `js/searchRecipe.js` | 搜索参数白名单快照、导入日期边界及文件夹交集、视觉查询来源与反馈样例的持久化和重放 |
@@ -82,6 +84,8 @@ Eagle（素材管理软件）的窗口插件，提供视频的语义检索：中
 
 ## 已踩过的坑（改 UI 前必读）
 
+剪辑项目和候选集工具分别在 `js/editProjects.js`、`js/shotTools.js`。项目文件夹偏好只从本库的快捷轨摘要和项目行为读取；运镜使用独立的 SQLite 缓存，默认不为既有镜头补算。具体操作见 [搜索契约](docs/contracts/search.md)、[仓库契约](docs/contracts/warehouse.md)和[索引契约](docs/contracts/index-service.md)。
+
 - 仓库列表使用可收缩内容列与独立操作列；操作按钮禁止换行，640px以下移到第二行。分类位于标题旁，不覆盖封面；选择边框不能改变卡片尺寸。备份/回收站位于页头最右侧，返回搜索统一使用顶部「新搜索」，筛选面板不放常驻操作说明；选中计数随筛选行显示，空选择时隐藏。卡片/列表共用数据及入口，缩略图沿用原限流队列。
 
 1. **flex 子项设 overflow:hidden 后最小高度变 0**——限高容器里整行被压成 0 高（文件夹树曾全体隐身）。解法：`flex-shrink: 0`
@@ -96,7 +100,7 @@ Eagle（素材管理软件）的窗口插件，提供视频的语义检索：中
 ## 验证
 
 - 语法：`node --check js/*.js`（无构建步骤）
-- 单元：`node tests/<name>.test.js`（全部 32 个，见 AGENTS.md 验证一节）
-- 浏览器 smoke：`NODE_PATH=<@playwright/mcp>/node_modules node tests/warehouse.smoke.js`（Edge headless；`WAREHOUSE_*_ONLY` 环境变量跑单个分段）
+- 单元：`node tools/run-tests.js timelineExport manualAdd` 按文件名运行，省略参数运行全部单元。
+- 浏览器 smoke：提供 Playwright 的 `NODE_PATH` 后运行 `node tools/run-tests.js smoke:settings`；`tests/warehouse.smoke.js` 负责夹具和入口，`tests/smoke/` 按功能分段。
 - 后端接口：`python\python.exe -m unittest tests.test_api_v1 tests.test_scene_query tests.test_transnet_shots`（在后端目录）
 - 端到端：重载插件 → 建索引 → 中文搜索 → 预览/定位/主题筛选
