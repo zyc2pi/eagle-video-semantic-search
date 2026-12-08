@@ -247,7 +247,7 @@ const ManualAdd = (() => {
     try {
       guard();
       const archive = store();
-      const entry = archive.list().entries.find((value) => value.id === id);
+      const entry = (await archive.listAsync()).entries.find((value) => value.id === id);
       if (!entry) throw new Error('目标主题已不存在，请重新选择');
       await archive.hydrateEntry(entry, ['matches', 'removedMatches']);
       if (session !== savedSession || generation !== targetGeneration) return;
@@ -266,7 +266,7 @@ const ManualAdd = (() => {
     }
   }
   /* matches 省略时取已选片段；预览区传入当前预览片段，提交后不清除选择。 */
-  function open(editEntry = null, matches = null) {
+  async function open(editEntry = null, matches = null) {
     hooks.checkIdle(); hooks.validateSource();
     const fromPreview = Array.isArray(matches);
     const selected = (fromPreview ? matches : Search.getSelectedMatches()) || [];
@@ -274,7 +274,20 @@ const ManualAdd = (() => {
     const editing = editEntry !== null;
     if (editing && (!editEntry?.id || !Array.isArray(editEntry.matches))) throw new Error('当前主题尚未加载，请重新打开主题');
     const target = editing ? SearchRecipe.clone(editEntry) : null;
-    const listing = editing ? null : store().list();
+    const library = eagle.library.path;
+    const version = sourceVersion;
+    const navigation = hooks.navigation();
+    const generation = ++targetGeneration;
+    const listing = editing ? null : await store().listAsync();
+    if (library !== eagle.library.path || version !== sourceVersion || generation !== targetGeneration) return;
+    if (navigation !== hooks.navigation()) return;
+    if (fromPreview) {
+      if (selected[0] !== Search.getActiveMatch()) return;
+    } else {
+      const latest = Search.getSelectedMatches() || [];
+      if (latest.length !== selected.length || latest.some((match, i) => match !== selected[i])) return;
+    }
+    hooks.checkIdle(); hooks.validateSource();
     const entries = editing ? [target] : listing.entries;
     if (!entries.length) throw new Error('还没有仓库主题，请先保存一个主题');
     const sessionMatches = editing ? editingMatches(target, selected).map((match) => SearchRecipe.clone(match)) : selected.map((match) => {
@@ -304,6 +317,7 @@ const ManualAdd = (() => {
     status(); renderActive(); renderReferences();
     $('manual-add-dialog').showModal();
     $(editing ? 'manual-add-score' : 'manual-add-target').focus();
+    if (editing) $('manual-add-score').select();
     if (!editing) {
       const recent = recentTarget(session.library);
       if (entries.some((entry) => entry.id === recent)) {
@@ -339,7 +353,7 @@ const ManualAdd = (() => {
   }
   function editScores(entry, matches = null) {
     if (!entry) throw new Error('请先打开当前主题再调整评分');
-    open(entry, matches);
+    return open(entry, matches);
   }
   const openFor = (matches) => open(null, matches);
   function submit(event) {
@@ -364,6 +378,10 @@ const ManualAdd = (() => {
       const additions = matches.map((match, index) => ({ match, score: session.scores[index].value,
         scoreMode: session.scores[index].mode, keepExisting: keepExisting(index) }));
       const result = archive.addMatches(target.id, additions, target.updatedAt, target.revision || 0);
+        if (typeof EditProjects !== 'undefined') {
+          try { EditProjects.scored(additions, result.entry); }
+          catch (error) { hooks.toast('主题已保存，项目评分记录失败：'+error.message,true); }
+        }
       hooks.onCommitted(result.entry, result.undoToken, { editing, targetId: target.id, library: session.library,
         beforeRevision: target.revision || 0, undoBytes: result.undoBytes,
         targetName: target.name, label: editing ? '调整评分' : '收录片段' });
@@ -377,7 +395,7 @@ const ManualAdd = (() => {
   }
   function init(callbacks) {
     hooks = callbacks;
-    $('btn-topic-add').addEventListener('click', () => { try { open(); } catch (error) { hooks.toast(error.message, true); } });
+    $('btn-topic-add').addEventListener('click', () => open().catch((error) => hooks.toast(error.message, true)));
     $('manual-add-target-query').addEventListener('input', filterTargets);
     $('manual-add-target').addEventListener('change', () => selectTarget());
     $('manual-add-refresh').addEventListener('click', () => selectTarget(false));
@@ -421,6 +439,12 @@ const ManualAdd = (() => {
       if (!session || event.altKey || event.metaKey) return;
       const target = event.target;
       if (target.id === 'manual-add-target-query' || target.tagName === 'SELECT') return;
+      if (/^[1-5]$/.test(event.key) && !event.ctrlKey && !event.shiftKey
+          && !target.isContentEditable && !['INPUT', 'TEXTAREA'].includes(target.tagName) && !keepExisting(session.index)) {
+        event.preventDefault();
+        setScore(session.index, Number(event.key));
+        renderActive(); status(); return;
+      }
       if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
         event.preventDefault(); event.stopPropagation(); move(event.key === 'ArrowLeft' ? -1 : 1);
       } else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {

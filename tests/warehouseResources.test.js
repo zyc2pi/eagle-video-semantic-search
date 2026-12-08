@@ -37,12 +37,43 @@ vm.runInNewContext(`${fs.readFileSync(path.join(__dirname, '../js/archiveStore.j
     assert.strictEqual(store.list().entries[0].cover.frame, 2, 'replace a lazily loaded previous cover');
     const target = path.join(root, 'warehouse', fs.readdirSync(path.join(root, 'warehouse')).find((name) => name.endsWith('.json')));
     assert(fs.statSync(target).size < 2000, 'manifest must not embed images or matches');
+    const plain = (value) => JSON.parse(JSON.stringify(value));
     const listed = store.list().entries[0];
     assert.strictEqual(listed.summary.matches, 1);
+    assert.deepStrictEqual(plain(listed.summary.coverMatch), { video_path: 'D:/fixture.mp4', start_frame: 1, end_frame: 2 });
     assert(Object.getOwnPropertyDescriptor(listed, 'matches').get);
-    await context.archive.open(root, library).hydrateEntry(listed);
-    assert.strictEqual(asyncReads, 3, 'separate open() must still hydrate asynchronously');
-    assert.strictEqual(listed.matches.length, 1);
+    const readsBeforeCover = asyncReads;
+    assert.deepStrictEqual(plain(await store.readCoverMatchAsync(listed)), { video_path: 'D:/fixture.mp4', start_frame: 1, end_frame: 2 });
+    assert.strictEqual(asyncReads, readsBeforeCover, 'summary.coverMatch avoids reading matches asset');
+    assert(Object.getOwnPropertyDescriptor(listed, 'matches').get, 'readCoverMatchAsync must keep matches lazy');
+    // Legacy manifest without summary.coverMatch: partial 8 KiB read must keep matches lazy.
+    const legacyListed = store.list().entries[0];
+    delete legacyListed.summary.coverMatch;
+    assert.deepStrictEqual(plain(await store.readCoverMatchAsync(legacyListed)), { video_path: 'D:/fixture.mp4', start_frame: 1, end_frame: 2 });
+    assert.strictEqual(asyncReads, readsBeforeCover, 'legacy cover partial read avoids full readFile');
+    assert(Object.getOwnPropertyDescriptor(legacyListed, 'matches').get, 'legacy partial cover read must keep matches lazy');
+    // Oversized first match (> 8 KiB) falls back to throwaway hydration without pinning matches.
+    const hugeTopic = store.add({ name: 'huge-first', recipe: null, view: {},
+      matches: [{ video_path: 'D:/huge.mp4', start_frame: 5, end_frame: 9, note: 'x'.repeat(10000) }] });
+    const hugeListed = store.list().entries.find((item) => item.id === hugeTopic.id);
+    delete hugeListed.summary.coverMatch;
+    assert.deepStrictEqual(plain(await store.readCoverMatchAsync(hugeListed)), { video_path: 'D:/huge.mp4', start_frame: 5, end_frame: 9 });
+    assert(Object.getOwnPropertyDescriptor(hugeListed, 'matches').get, 'fallback cover read must not pin matches on entry');
+    const emptyTopic = store.add({ name: 'empty', recipe: null, view: {}, matches: [] });
+    const emptyListed = store.list().entries.find((item) => item.id === emptyTopic.id);
+    assert.strictEqual(await store.readCoverMatchAsync(emptyListed), null);
+    store.remove(hugeTopic.id);
+    store.remove(emptyTopic.id);
+    store.setRetention(10, 30);
+    // Clean up extra trash entries from helper topics so later trash count assertions stay exact.
+    const cleanedManifest = JSON.parse(fs.readFileSync(target, 'utf8'));
+    cleanedManifest.trash = [];
+    fs.writeFileSync(target, JSON.stringify(cleanedManifest));
+    const freshListed = store.list().entries[0];
+    const readsBeforeHydrate = asyncReads;
+    await context.archive.open(root, library).hydrateEntry(freshListed);
+    assert.strictEqual(asyncReads - readsBeforeHydrate, 3, 'separate open() must still hydrate asynchronously');
+    assert.strictEqual(freshListed.matches.length, 1);
     const before = fs.readFileSync(target, 'utf8');
     failCommit = true;
     assert.throws(() => store.remove(entry.id), /commit failed/);

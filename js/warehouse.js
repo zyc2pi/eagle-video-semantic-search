@@ -5,6 +5,7 @@ const Warehouse = (() => {
   let data;
   let current = null;
   let currentLibrary = null;
+  let currentBridgeVersion = -1;
   let searchSession = null; // 打开第一个主题前的独立搜索状态，主题间切换不覆盖。
   let searchBrowsePosition = null;
   let categoryLibrary = null;
@@ -60,7 +61,8 @@ const Warehouse = (() => {
     const category = $('warehouse-category').value;
     if (category === '*') return { label: '全部主题', include: () => true };
     const ids = ArchiveStore.categoryTree(data.categories).byId.get(category)?.ids || new Set([category]);
-    return { label: `分类「${categoryName(category)}」`, include: (entry) => ids.has(entry.categoryId || '') };
+    const projectTopics = category === '' && typeof EditProjects !== 'undefined' ? EditProjects.projectTopicIds() : null;
+    return { label: `分类「${categoryName(category)}」`, include: (entry) => ids.has(entry.categoryId || '') && !projectTopics?.has(entry.id) };
   }
 
   function syncBatchUpdate() {
@@ -155,7 +157,7 @@ const Warehouse = (() => {
   }
   async function attempt(action) {
     try { await action(); } catch (error) { hooks.toast(error.message, true, 6500); }
-    finally { WarehouseNavigation.refresh(); }
+    finally { await WarehouseNavigation.refresh(); }
   }
 
   function syncUndoActions() {
@@ -244,9 +246,9 @@ const Warehouse = (() => {
     if (!current || currentLibrary !== eagle.library.path || document.body.dataset.page === 'warehouse') return;
     const filter = Search.getArchiveFilter();
     localFilters.set(timeKey(current), filter);
-    const { query, source, tags, orientation, maxDur, minScore, membership, videoLimit, queryHits } = filter;
+    const { query, source, tags, orientation, maxDur, minScore, membership, videoLimit, queryHits, dedupFiles } = filter;
     topicPositions.set(timeKey(current), { view: Search.getView(), position: Search.captureBrowsePosition(),
-      filter: { query, source, tags, orientation, maxDur, minScore, membership, videoLimit, queryHits }, time: localTime(current) });
+      filter: { query, source, tags, orientation, maxDur, minScore, membership, videoLimit, queryHits, dedupFiles }, time: localTime(current) });
   }
   function rememberWarehousePosition() {
     if (document.body.dataset.page !== 'warehouse' || cards.state.library !== eagle.library.path) return;
@@ -280,6 +282,10 @@ const Warehouse = (() => {
     cards.clearQuery();
     document.body.dataset.page = 'search';
     $('warehouse-page').classList.add('hidden');
+    if (typeof EditProjects !== 'undefined') {
+      EditProjects.hideProjectPage();
+      EditProjects.syncContextBanner();
+    }
     WarehouseNavigation.refresh();
     if (typeof TopicRelations !== 'undefined') TopicRelations.refresh();
   }
@@ -314,6 +320,10 @@ const Warehouse = (() => {
     checkIdle();
     detachTopic(false);
     Search.restoreState(sameLibrary ? session.state : null);
+    if (typeof EditProjects !== 'undefined' && EditProjects.current()) {
+      if (!sameLibrary) EditProjects.applyDefaults();
+      else if (EditProjects.activeSearchCacheId()) EditProjects.syncSearchControls();
+    }
     $('query').value = sameLibrary ? session.queryInput : '';
     const view = Search.getView();
     $('view-sort').value = view.sortBy;
@@ -324,36 +334,72 @@ const Warehouse = (() => {
     $('query').focus();
   }
 
+  function copyEntryMetadata(entry) {
+    const copy = {};
+    for (const key of Object.keys(entry)) {
+      if (!Object.getOwnPropertyDescriptor(entry, key)?.get) copy[key] = entry[key];
+    }
+    return copy;
+  }
+
   async function open(options = {}) {
     await attempt(async () => {
+      Search.cancelUserSearch?.();
       checkIdle();
       const navigation = beginNavigation();
+      const wasWarehouse = document.body.dataset.page === 'warehouse';
       clearTimeout(sceneQueryTimer);
       rememberTopicPosition();
       rememberWarehousePosition();
-      if (!current && document.body.dataset.page !== 'warehouse') searchBrowsePosition = Search.captureBrowsePosition();
+      if (!current && !wasWarehouse) searchBrowsePosition = Search.captureBrowsePosition();
       const library = eagle.library.path;
-      const position = options.category !== undefined ? null : warehousePositions.get(SearchRecipe.normalize(library));
-      try { data = store().list(); }
-      catch (error) { recoveryDialog(); throw error; }
-      const pathMap = await Bridge.refreshPathMap();
+      const savedPosition = warehousePositions.get(SearchRecipe.normalize(library));
+      const position = options.category !== undefined
+        ? (savedPosition && (savedPosition.query || '') === '' && savedPosition.category === options.category
+          && savedPosition.favoritesOnly === (options.favoritesOnly === true) ? savedPosition : null)
+        : savedPosition;
+      let snapshot;
+      try { snapshot = await store().listAsync(); }
+      catch (error) { if (currentNavigation(navigation)) { recoveryDialog(); throw error; } return; }
+      if (!currentNavigation(navigation)) return;
+      const cachedMap = typeof Bridge.cachedPathMap === 'function' ? Bridge.cachedPathMap() : null;
+      const pathMap = cachedMap || await Bridge.refreshPathMap();
       if (!currentNavigation(navigation)) return;
       checkIdle();
-      itemsById = new Map([...pathMap.values()].map((item) => [item.id, item]));
+      itemsById = (typeof Bridge.cachedIdMap === 'function' && Bridge.cachedIdMap())
+        || new Map([...pathMap.values()].map((item) => [item.id, item]));
       Search.pausePreview();
-      $('warehouse-query').value = position?.query ?? (cards.state.library === library ? $('warehouse-query').value : '');
-      categoryOptions($('warehouse-category'), true, position?.category ?? (cards.state.library === library ? $('warehouse-category').value || '*' : '*'));
-      if (position) cards.state.viewMode = position.viewMode;
-      cards.state.favoritesOnly = position?.favoritesOnly ?? (cards.state.library === library ? cards.state.favoritesOnly : false);
-      if (options.category !== undefined) {
-        $('warehouse-query').value = '';
-        $('warehouse-category').value = options.category;
-        cards.state.favoritesOnly = options.favoritesOnly === true;
+      const targetQuery = options.category !== undefined ? ''
+        : (position?.query ?? (cards.state.library === library ? $('warehouse-query').value : ''));
+      const targetCategory = options.category !== undefined ? options.category
+        : (position?.category ?? (cards.state.library === library ? $('warehouse-category').value || '*' : '*'));
+      const targetFavoritesOnly = options.category !== undefined ? options.favoritesOnly === true
+        : (position?.favoritesOnly ?? (cards.state.library === library ? cards.state.favoritesOnly : false));
+      const categoriesChanged = !data || cards.state.library !== library
+        || JSON.stringify(data.categories) !== JSON.stringify(snapshot.categories);
+      $('warehouse-query').value = targetQuery;
+      if (categoriesChanged) {
+        data = snapshot;
+        categoryOptions($('warehouse-category'), true, targetCategory);
+      } else {
+        $('warehouse-category').value = targetCategory;
+        if ($('warehouse-category').selectedIndex < 0) $('warehouse-category').value = '*';
       }
+      if (position) cards.state.viewMode = position.viewMode;
+      cards.state.favoritesOnly = targetFavoritesOnly;
       cards.state.library = library;
       cards.syncViewButtons();
       document.body.dataset.page = 'warehouse';
       $('warehouse-page').classList.remove('hidden');
+      if (typeof EditProjects !== 'undefined') {
+        EditProjects.hideProjectPage();
+        EditProjects.syncContextBanner();
+      }
+      if (cards.reuse(snapshot, position, { wasWarehouse })) {
+        syncBatchUpdate();
+        return;
+      }
+      data = snapshot;
       renderCards(position);
     });
   }
@@ -616,7 +662,7 @@ const Warehouse = (() => {
     try {
       const cover = await Search.captureCover();
       if (current?.id !== entry.id || eagle.library.path !== library) throw new Error('主题已切换，请重新选择封面');
-      current = archive.setCover(entry.id, cover, entry.updatedAt);
+      current = archive.setCover(entry.id, cover, entry.updatedAt, entry.revision || 0);
       data = archive.list();
       syncTopic();
       hooks.toast(`已将当前画面设为「${current.name}」的封面`);
@@ -629,6 +675,7 @@ const Warehouse = (() => {
   }
 
   async function load(entry, { resetView = false } = {}) {
+    Search.cancelUserSearch?.();
     checkIdle();
     const navigation = beginNavigation();
     clearTimeout(sceneQueryTimer);
@@ -636,7 +683,21 @@ const Warehouse = (() => {
     restoringBrowseGeneration = navigation.generation;
     try {
       const library = eagle.library.path;
-      await store().hydrateEntry(entry);
+      const bridgeVersion = typeof Bridge !== 'undefined' && typeof Bridge.cacheVersion === 'function' ? Bridge.cacheVersion() : 0;
+      if (!resetView && current && currentLibrary === library && currentBridgeVersion === bridgeVersion
+          && current.id === entry.id && current.revision === entry.revision && current.updatedAt === entry.updatedAt
+          && document.body.dataset.topic === 'true' && Array.isArray(current.matches)
+          && Search.getRawMatches().length === current.matches.length) {
+        if (document.body.dataset.page !== 'search') {
+          showSearch({ preserveNavigation: true });
+          syncTopic();
+          await restoreTopicPosition(topicPositions.get(timeKey(current))?.position);
+          if (!currentNavigation(navigation)) return false;
+        }
+        return true;
+      }
+      const hydrated = copyEntryMetadata(entry);
+      await store().hydrateEntry(entry, undefined, hydrated);
       if (!currentNavigation(navigation)) return false;
       checkIdle();
       if (!current && !searchSession) {
@@ -644,15 +705,16 @@ const Warehouse = (() => {
         state.position = searchBrowsePosition || state.position;
         searchSession = { state, queryInput: $('query').value };
       }
-      if (current?.id !== entry.id) clearRemovalUi();
-      const browse = topicPositions.get(timeKey(entry));
-      const result = await Search.loadResults(entry.matches, entry.recipe?.query || entry.query || entry.name,
-        entry.recipe, !resetView && browse?.view || entry.view, entry.newKeys || [], localTime(entry), localFilter(entry),
+      if (current?.id !== hydrated.id) clearRemovalUi();
+      const browse = topicPositions.get(timeKey(hydrated));
+      const result = await Search.loadResults(hydrated.matches, hydrated.recipe?.query || hydrated.query || hydrated.name,
+        hydrated.recipe, !resetView && browse?.view || hydrated.view, hydrated.newKeys || [], localTime(hydrated), localFilter(hydrated),
         { shouldApply: () => currentNavigation(navigation) });
       if (result === null || !currentNavigation(navigation)) return false;
-      current = entry;
+      current = hydrated;
       currentLibrary = library;
-      $('query').value = entry.recipe?.query || entry.query || '';
+      currentBridgeVersion = typeof Bridge !== 'undefined' && typeof Bridge.cacheVersion === 'function' ? Bridge.cacheVersion() : 0;
+      $('query').value = hydrated.recipe?.query || hydrated.query || '';
       const view = Search.getView();
       $('view-sort').value = view.sortBy;
       $('view-min-dur').value = view.minDur;
@@ -661,8 +723,8 @@ const Warehouse = (() => {
       syncTopic();
       await restoreTopicPosition(browse?.position);
       if (!currentNavigation(navigation)) return false;
-      if (removedSession?.id === entry.id) {
-        removedSession.records = entry.removedMatches || [];
+      if (removedSession?.id === hydrated.id) {
+        removedSession.records = hydrated.removedMatches || [];
         renderRemovedMatches();
       }
       return true;
@@ -751,7 +813,7 @@ const Warehouse = (() => {
     $('warehouse-update-all')?.addEventListener('click', () => attempt(() => updates.batchUpdate(batchScope())));
     $('warehouse-category').addEventListener('change', syncBatchUpdate);
     WarehouseNavigation.init({
-      attempt, toast: hooks.toast, snapshot: () => store().list(),
+      attempt, toast: hooks.toast, snapshot: () => store().listAsync(),
       newHits: (entry) => updates.newHitsFor(entry),
       active: () => ({ page: document.body.dataset.page, topicId: current?.id,
         category: $('warehouse-category').value, favoritesOnly: cards.state.favoritesOnly }),
@@ -827,7 +889,7 @@ const Warehouse = (() => {
       attempt(undoManualEdit);
     }, { description: '撤销最近一次收录或评分', preventDefault: false });
     if (typeof ManualAdd !== 'undefined') ManualAdd.init({
-      toast: hooks.toast, checkIdle,
+      toast: hooks.toast, checkIdle, navigation: () => navigationGeneration,
       validateSource: () => { if (current) requireTopic(); },
       onCommitted: (entry, undoToken, metadata = {}) => {
         if (undoToken) undoManager?.record({ entry, undoToken, ...metadata });
@@ -861,11 +923,11 @@ const Warehouse = (() => {
     $('topic-removed').addEventListener('click', () => attempt(showRemovedMatches));
     $('btn-topic-remove').addEventListener('click', () => attempt(() => removeTopicMatches(Search.getSelectedMatches())));
     $('btn-aesthetics').addEventListener('click', () => attempt(scoreSelected));
-    $('btn-topic-score').addEventListener('click', () => attempt(() => { requireTopic(); ManualAdd.editScores(current); }));
+    $('btn-topic-score').addEventListener('click', () => attempt(() => { requireTopic(); return ManualAdd.editScores(current); }));
     // 预览区「⋯」：只作用于当前预览片段，不改动已选片段。
     const previewMatches = () => [Search.getActiveMatch()].filter(Boolean);
     $('btn-preview-topic-remove').addEventListener('click', () => attempt(() => removeTopicMatches(previewMatches())));
-    $('btn-preview-topic-score').addEventListener('click', () => attempt(() => { requireTopic(); ManualAdd.editScores(current, previewMatches()); }));
+    $('btn-preview-topic-score').addEventListener('click', () => attempt(() => { requireTopic(); return ManualAdd.editScores(current, previewMatches()); }));
     const applySceneFilter = () => attempt(async () => {
       checkIdle();
       if (current) requireTopic();
@@ -876,6 +938,7 @@ const Warehouse = (() => {
           tags: $('result-tags').value,
           membership: $('result-membership').value, videoLimit: Number($('result-video-limit').value),
           queryHits: Number($('result-query-hits').value),
+          dedupFiles: !!$('result-dedup-files')?.checked,
           minAesthetic: $('result-aesthetic-min').value === '' ? null : Number($('result-aesthetic-min').value),
           maxDur: maximum.value === '' ? null : Number(maximum.value) };
         const library = eagle.library.path;
@@ -909,7 +972,7 @@ const Warehouse = (() => {
       clearTimeout(sceneQueryTimer);
       applySceneFilter();
     });
-    ['result-aesthetic-min', 'result-max-dur', 'result-membership', 'result-video-limit', 'result-query-hits'].forEach((id) => $(id).addEventListener('change', () => {
+    ['result-aesthetic-min', 'result-max-dur', 'result-membership', 'result-video-limit', 'result-query-hits', 'result-dedup-files'].forEach((id) => $(id).addEventListener('change', () => {
       clearTimeout(sceneQueryTimer); applySceneFilter();
     }));
     $('topic-filter-threshold').addEventListener('change', () => attempt(() => {
@@ -989,7 +1052,7 @@ const Warehouse = (() => {
     $('btn-cover-next-frame').addEventListener('click', () => attempt(() => { checkIdle(); Search.stepPreviewFrame(1); }));
     $('topic-reset-cover').addEventListener('click', () => attempt(() => {
       checkIdle();
-      current = store().setCover(current.id, null, current.updatedAt);
+      current = store().setCover(current.id, null, current.updatedAt, current.revision || 0);
       data = store().list();
       syncTopic();
       hooks.toast('已恢复默认片段封面');
@@ -1065,6 +1128,16 @@ const Warehouse = (() => {
     return { id: current.id, library: currentLibrary, generation: navigationGeneration };
   }
 
-  return { init, open, saveCurrent: editor.saveCurrent, pruneMissingVideos, previewPrune, getScopeContext, getCurrentName: () => current?.name || '',
+  function leaveForProject() {
+    checkIdle();
+    navigationGeneration += 1;
+    clearTimeout(sceneQueryTimer);
+    rememberWarehousePosition();
+    cards.cancelBoxSelection();
+    cards.closeContextMenu();
+    Search.pausePreview();
+  }
+
+  return { init, open, load, leaveForProject, currentEntry: () => current, showDetached() { checkIdle(); detachTopic(false); showSearch(); }, saveCurrent: editor.saveCurrent, pruneMissingVideos, previewPrune, getScopeContext, getCurrentName: () => current?.name || '',
     autoCheckNewMaterials: () => updates.autoCheckNewMaterials(), syncBatchUpdate };
 })();

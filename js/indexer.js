@@ -8,10 +8,12 @@ const Indexer = (() => {
   let failures = 0;
   let listeners = {};
   let uncertainSubmission = null;
+  let uncertainRetry = null;
   let legacyIndexDetected = null;
   const completedCleanups = new Set();
 
   function isRunning() { return running || submitting; }
+  function hasPendingJob() { return isRunning() || !!uncertainSubmission || !!uncertainRetry; }
   function stopPolling() {
     generation += 1;
     if (timer !== null) clearTimeout(timer);
@@ -72,7 +74,7 @@ const Indexer = (() => {
     const poll = async () => {
       let status;
       try {
-        status = await Api.indexStatus(id);
+        status = await Api.indexStatus(id, { summary: true });
         if (!status?.state) throw new Error('状态无效');
       } catch (error) {
         if (token !== generation) return;
@@ -115,7 +117,7 @@ const Indexer = (() => {
   }
 
   async function cancel() {
-    if (!jobId) return { ok: false, message: '尚未取得任务身份，不能取消其他插件的任务' };
+    if (!running || !jobId) return { ok: false, message: '当前没有正在监视的索引任务' };
     try {
       const resp = await Api.cancelIndex(jobId);
       return resp.ok ? { ok: true } : { ok: false, message: resp.data?.error || '停止请求失败，仍在监视任务' };
@@ -124,10 +126,14 @@ const Indexer = (() => {
 
   async function recover(handlers = {}) {
     if (isRunning()) return null;
+    const port = Config.get().port;
     const library = await Bridge.resolveLibraryIdentity();
     const jobs = await Api.listIndexJobs(library.id);
-    if (isRunning()) return null;
-    let job = jobs.find((value) => value.source === 'semantic-search' && ['queued', 'running', 'cancelling'].includes(value.state));
+    if (isRunning() || Config.get().port !== port) return null;
+    const pendingKey = uncertainSubmission?.metadata.idempotency_key || uncertainRetry?.key;
+    let job = pendingKey && jobs.find((value) => value.idempotency_key === pendingKey);
+    if (job) { uncertainSubmission = null; uncertainRetry = null; }
+    else job = jobs.find((value) => value.source === 'semantic-search' && ['queued', 'running', 'cancelling'].includes(value.state));
     if (!job) {
       const completed = jobs.filter((value) => value.source === 'semantic-search' && value.state === 'done'
         && (value.prune_missing || value.cleanup_after_retry)).sort((a, b) => b.finished_at - a.finished_at)[0];
@@ -141,19 +147,27 @@ const Indexer = (() => {
 
   async function retry(id, idempotencyKey, handlers = {}) {
     if (isRunning()) throw new Error('已有索引任务正在提交或监视，请等待后重试');
+    if (uncertainSubmission || (uncertainRetry && uncertainRetry.id !== id)) throw new Error('请先确认上一次索引提交结果');
     submitting = true;
+    uncertainRetry ??= { id, key: idempotencyKey };
     try {
-      const response = await Api.retryIndex(id, idempotencyKey);
+      const response = await Api.retryIndex(id, uncertainRetry.key);
       if (!response?.job_id) throw new Error('服务未返回重试任务身份，请按原请求重试确认');
+      uncertainRetry = null;
       watch(response.job_id, handlers);
       return response;
+    } catch (error) {
+      if (error.status >= 400 && error.status < 500) uncertainRetry = null;
+      throw error;
     } finally { submitting = false; }
   }
 
-  async function start(mode, handlers = {}, { beforeSubmit } = {}) {
+  async function start(mode, handlers = {}, { beforeSubmit, canSubmit } = {}) {
     if (submitting) return { started: false, message: '任务正在提交，请稍候' };
     if (running) return { started: false, message: '已有索引任务正在监视，断线时也请勿重复提交' };
+    if (uncertainRetry) return { started: false, message: '请在任务记录中再次确认原失败项重试' };
     submitting = true;
+    const confirming = !!uncertainSubmission;
     try {
       const library = await Bridge.resolveLibraryIdentity();
       let submission = uncertainSubmission;
@@ -181,14 +195,19 @@ const Indexer = (() => {
         }
         submission = {
           paths: videos.map((item) => item.filePath), name: library.index_name,
-          model: Config.get().modelName, rebuild: mode === 'rebuild', pruneMissing,
+          config: { ...Config.get() }, rebuild: mode === 'rebuild', pruneMissing,
           metadata: { library_id: library.id, library_path: library.path, source: 'semantic-search', idempotency_key: require('crypto').randomUUID() },
         };
+        if (typeof ShotTools !== 'undefined') {
+          const since=ShotTools.motionSince();
+          submission.metadata.motionPaths=videos.filter(item=>Number(item.importedAt)>=since).map(item=>item.filePath);
+        }
       }
       uncertainSubmission = submission;
-      const response = await Api.startIndex(submission.paths, submission.name, submission.model, submission.rebuild, submission.pruneMissing, submission.metadata);
+      const response = await Api.startIndex(submission.paths, submission.name, submission.config.modelName,
+        submission.rebuild, submission.pruneMissing, submission.metadata, submission.config, canSubmit);
       if (!response.ok) {
-        uncertainSubmission = null;
+        if (response.status >= 400 && response.status < 500) uncertainSubmission = null;
         throw new Error(response.data?.error || ('启动索引失败（HTTP ' + response.status + '）'));
       }
       if (!response.data?.job_id) throw new Error('服务未返回任务身份；请确认服务已升级');
@@ -196,7 +215,7 @@ const Indexer = (() => {
       watch(response.data.job_id, handlers);
       return { started: true, count: submission.paths.length };
     } catch (error) {
-      if (error.indexNotSubmitted) uncertainSubmission = null;
+      if (error.indexNotSubmitted && !confirming) uncertainSubmission = null;
       return { started: false, message: error.message + (uncertainSubmission ? '；提交结果未知，再次点击将按原请求确认，不会重复建任务' : '') };
     } finally { submitting = false; }
   }
@@ -209,5 +228,5 @@ const Indexer = (() => {
     legacyIndexDetected = null;
   }
 
-  return { start, retry, cancel, recover, isRunning, detectLegacyIndex, getLegacyIndexInfo, clearLegacyIndexCache };
+  return { start, retry, cancel, recover, isRunning, hasPendingJob, detectLegacyIndex, getLegacyIndexInfo, clearLegacyIndexCache };
 })();

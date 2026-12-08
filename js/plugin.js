@@ -38,6 +38,7 @@
     $('service-text').hidden = serviceOnline;
     $('service-status').title = message;
     $('service-status').setAttribute('aria-label', message);
+    Search.setServiceState?.(state, message);
     updateButtons();
     if (serviceOnline && !wasOnline) {
       Search.retryThumbnails();
@@ -65,7 +66,13 @@
   function updateButtons() {
     const indexing = Indexer.isRunning() || Search.isBusy() || (typeof FrameSearch !== 'undefined' && FrameSearch.isBusy())
       || (typeof ShotAnalysis !== 'undefined' && ShotAnalysis.isBusy());
-    $('btn-search').disabled = !serviceOnline || indexing;
+    // 可取消的搜索进行中，搜索按钮保持可点，再点一下即取消（见 onSearchButton）
+    const cancellable = !!Search.isCancellable?.();
+    const searchBtn = $('btn-search');
+    searchBtn.disabled = cancellable ? false : (!serviceOnline || indexing);
+    searchBtn.classList.toggle('cancellable', cancellable);
+    if (cancellable) { searchBtn.textContent = '搜索中…'; searchBtn.title = '再点一下取消搜索'; }
+    else if (searchBtn.title === '再点一下取消搜索') searchBtn.removeAttribute('title');
     $('btn-sequence-search').disabled = !serviceOnline || indexing;
     $('btn-refine-results').disabled = !serviceOnline || indexing || !Search.hasResults();
     $('result-refine-weight').disabled = indexing;
@@ -78,6 +85,7 @@
     $('btn-frame-continue').disabled = !serviceOnline || indexing;
     if (typeof Warehouse !== 'undefined') Warehouse.syncBatchUpdate?.();
     if (typeof ShotAnalysis !== 'undefined') ShotAnalysis.updateButton();
+    Search.refreshWelcome?.();
   }
 
   function closeIndexModeMenu() {
@@ -237,12 +245,14 @@
     return confirmed;
   }
 
-  async function startIndexing(mode, { trigger = 'button' } = {}) {
+  async function startIndexing(mode, { trigger = 'button', canSubmit } = {}) {
     if (Search.isBusy()) { toast('搜索进行中，请稍候再建索引'); return; }
     closeIndexModeMenu();
     await ensureIndexOutcomeBaseline();
+    if (canSubmit && !canSubmit()) return;
     const result = await Indexer.start(mode, indexHandlers(), {
-      beforeSubmit: (videos, library) => confirmFullIndex(mode, trigger, videos, library),
+      canSubmit,
+      beforeSubmit: (videos, library) => (!canSubmit || canSubmit()) && confirmFullIndex(mode, trigger, videos, library),
     });
     updateButtons();
     if (!result.started) {
@@ -264,339 +274,10 @@
     if (!r.ok) toast(r.message, true);
   }
 
-  // ---------- 搜索范围选择器（整库 / 跟随 Eagle 选中 / 指定 / 排除，均递归子文件夹）----------
-  let scopeDialogChecked = new Set(); // 对话框内当前勾选的文件夹 id
-  let scopeDialogExpanded = new Set(); // 展开状态按素材库记在本机，重新打开沿用
-  let scopeFolderRoots = [];
-  let scopeDialogTarget = null;
-  let scopeLocatedIds = new Set(); // 「勾选 Eagle 当前选中文件夹」定位到的行，高亮提示
-  const scopeExpandedKey = () => `scopeFolderExpanded:${SearchRecipe.normalize(eagle.library.path)}`;
-
-  function loadScopeExpanded() {
-    try {
-      const ids = JSON.parse(localStorage.getItem(scopeExpandedKey()) || '[]');
-      return new Set(Array.isArray(ids) ? ids.filter((id) => typeof id === 'string') : []);
-    } catch { return new Set(); }
-  }
-
-  function saveScopeExpanded() {
-    try { localStorage.setItem(scopeExpandedKey(), JSON.stringify([...scopeDialogExpanded])); } catch { /* 仅为便利，失败不影响范围 */ }
-  }
-  let scopeOperation = 0;
-  let applyingScope = null;
-  let scopeContextGeneration = 0;
   let excludingFolder = false;
-  // 实时跟随最近一次读到的 Eagle 选中文件夹：null 表示未开启或尚未读取，[] 表示未选中。
-  let followedFolders = null;
-  let followedKey = null;
-  let followPolling = false;
-  const FOLLOW_POLL_MS = 1500;
-  const isFollowActive = () => Config.get().scopeFollow && !!followedFolders?.length;
-
-  function updateScopeButton() {
-    const cfg = Config.get();
-    // 固定范围（弹窗选择）
-    let label = '整个库';
-    if (cfg.scopeMode === 'custom') label = `指定 ${cfg.scopeFolderIds.length} 个文件夹`;
-    else if (cfg.scopeMode === 'exclude') label = `排除 ${cfg.scopeFolderIds.length} 个文件夹`;
-    if (cfg.scopeExcludeFolderIds.length) label += `，另排除 ${cfg.scopeExcludeFolderIds.length} 个`;
-    const overridden = isFollowActive();
-    for (const id of ['btn-scope', 'topic-filter-scope']) {
-      $(id).textContent = label;
-      $(id).classList.toggle('scoped', cfg.scopeMode !== 'all' || cfg.scopeExcludeFolderIds.length > 0);
-      $(id).classList.toggle('overridden', overridden);
-      $(id).title = overridden ? '实时跟随 Eagle 选中文件夹时，固定范围暂不使用（另排除的文件夹仍生效）' : '选择固定搜索范围（含子文件夹）';
-    }
-    // 实时跟随（独立开关）
-    let status = '';
-    if (cfg.scopeFollow) {
-      if (!followedFolders) status = '读取中…';
-      else if (!followedFolders.length) status = 'Eagle 未选中文件夹，使用固定范围';
-      else status = `当前「${followedFolders[0].name}」${followedFolders.length > 1 ? `等 ${followedFolders.length} 个` : ''}`;
-    }
-    for (const [box, text] of [['scope-follow', 'scope-follow-status'], ['topic-scope-follow', 'topic-scope-follow-status']]) {
-      $(box).checked = cfg.scopeFollow;
-      $(text).textContent = status;
-      $(text).title = status;
-    }
-  }
-
-  function rememberFollowed(followed, key) {
-    followedFolders = followed;
-    followedKey = key ?? null;
-  }
-
-  const scopeChoiceKey = (library) => `eagle-semantic-scope:${SearchRecipe.normalize(library)}`;
-
-  function saveScopeChoice(library, config = Config.get()) {
-    const { scopeMode, scopeFollow, scopeFolderIds, scopeExcludeFolderIds } = config;
-    try {
-      localStorage.setItem(scopeChoiceKey(library), JSON.stringify({ scopeMode, scopeFollow, scopeFolderIds, scopeExcludeFolderIds }));
-    } catch (error) { console.warn('[Scope] 保存范围失败', error); }
-  }
-
-  function resetSearchScope({ restore = false } = {}) {
-    scopeOperation += 1;
-    rememberFollowed(null, null);
-    const library = eagle.library.path;
-    Config.setScope({ scopeLibrary: library });
-    if (restore) {
-      try {
-        const saved = JSON.parse(localStorage.getItem(scopeChoiceKey(library)) || 'null');
-        if (saved) Config.setScope({ ...saved, scopeLibrary: library });
-      } catch (error) { console.warn('[Scope] 恢复范围失败', error); }
-    } else saveScopeChoice(library);
-    Search.setScopeFilter(null, library);
-    updateScopeButton();
-  }
-
-  /* 实时跟随：窗口打开期间定时读取 Eagle 选中文件夹，变化时立即重算本地筛选。
-     正在搜索或页面切换时跳过，下一轮再试。 */
-  async function pollFollowedFolders() {
-    if (!pluginVisible || !Config.get().scopeFollow || applyingScope !== null || followPolling || Search.isBusy()) return;
-    followPolling = true;
-    try {
-      const target = scopeContext();
-      const operation = scopeOperation;
-      const cfg = Config.get();
-      const snapshot = await SearchRecipe.scopeFromConfig(cfg);
-      if (operation !== scopeOperation || snapshot.followKey === followedKey || !pluginVisible || !isScopeContextCurrent(target)) return;
-      await applySessionScope(cfg, target, () => pluginVisible, snapshot);
-    } catch (error) {
-      console.warn('[Scope] 实时跟随读取 Eagle 选中文件夹失败', error);
-    } finally {
-      followPolling = false;
-    }
-  }
-
-  async function setScopeFollow(enabled) {
-    const cfg = Config.get();
-    try {
-      await applySessionScope({ ...cfg, scopeFollow: enabled }, scopeContext());
-    } catch (error) {
-      toast(error.message, true);
-      updateScopeButton();
-    }
-  }
-
-  /* 首次进入或换库时，读取该库上次选择的范围。 */
-  function resetScopeIfLibraryChanged() {
-    const cfg = Config.get();
-    if (cfg.scopeLibrary !== eagle.library.path) resetSearchScope({ restore: true });
-  }
-
-  function scopeContext() {
-    return { library: eagle.library.path, generation: scopeContextGeneration, page: document.body.dataset.page,
-      topic: document.body.dataset.topic === 'true' ? Warehouse.getScopeContext() : null };
-  }
-
-  function isScopeContextCurrent(target) {
-    if (target.library !== eagle.library.path || target.generation !== scopeContextGeneration
-        || target.page !== document.body.dataset.page || Search.isBusy()) return false;
-    if (target.topic) {
-      try {
-        const current = Warehouse.getScopeContext();
-        return current.id === target.topic.id && current.generation === target.topic.generation;
-      } catch { return false; }
-    }
-    return document.body.dataset.topic !== 'true';
-  }
-
-  async function applySessionScope(config, target, shouldApply = () => true, snapshot = null, persist = !snapshot) {
-    const operation = ++scopeOperation;
-    applyingScope = operation;
-    try {
-      // 未写明的字段沿用当前会话（尤其是实时跟随开关）。
-      const current = Config.get();
-      const next = { scopeMode: current.scopeMode, scopeFollow: current.scopeFollow, scopeFolderIds: current.scopeFolderIds,
-        scopeExcludeFolderIds: current.scopeExcludeFolderIds, ...config };
-      if (next.scopeMode === 'selected') { next.scopeMode = 'all'; next.scopeFollow = true; }
-      const { scope, followed, followKey } = snapshot || await SearchRecipe.scopeFromConfig(next);
-      const resolved = await SearchRecipe.resolveScope(scope, { mode: 'all' });
-      if (operation !== scopeOperation || !shouldApply()) return false;
-      if (!isScopeContextCurrent(target)) throw new Error('页面或素材库已切换，请重新选择范围');
-      Config.setScope({ ...next, scopeLibrary: target.library });
-      if (persist) saveScopeChoice(target.library);
-      rememberFollowed(followed, followKey);
-      Search.setScopeFilter(resolved.paths, target.library);
-      updateScopeButton();
-      return true;
-    } finally {
-      if (applyingScope === operation) applyingScope = null;
-    }
-  }
-
-  function renderFolderRows(rows, container) {
-    const scrollTop = container.scrollTop;
-    container.innerHTML = '';
-    rows.forEach((r) => {
-      const row = document.createElement('div');
-      row.className = 'folder-row';
-      row.dataset.folderId = r.id;
-      if (scopeLocatedIds.has(r.id)) row.classList.add('located');
-      row.style.paddingLeft = `${r.depth * 18}px`;
-
-      if (r.hasChildren) {
-        const toggle = document.createElement('button');
-        toggle.type = 'button';
-        toggle.className = 'folder-toggle';
-        toggle.textContent = r.expanded ? '▾' : '▸';
-        toggle.setAttribute('aria-expanded', String(r.expanded));
-        toggle.setAttribute('aria-label', `${r.expanded ? '收起' : '展开'} ${r.name}`);
-        toggle.addEventListener('click', () => {
-          if (r.expanded) scopeDialogExpanded.delete(r.id);
-          else scopeDialogExpanded.add(r.id);
-          saveScopeExpanded();
-          renderFolderTree(container);
-        });
-        row.appendChild(toggle);
-      } else {
-        const spacer = document.createElement('span');
-        spacer.className = 'folder-toggle-spacer';
-        row.appendChild(spacer);
-      }
-
-      const cb = document.createElement('input');
-      cb.type = 'checkbox';
-      cb.checked = scopeDialogChecked.has(r.id);
-      cb.addEventListener('change', () => {
-        if (cb.checked) scopeDialogChecked.add(r.id);
-        else scopeDialogChecked.delete(r.id);
-        // 排除模式保留；其他模式勾选后切到指定文件夹。
-        if (!document.querySelector('input[name="scope-mode"][value="exclude"]').checked) {
-          document.querySelector('input[name="scope-mode"][value="custom"]').checked = true;
-        }
-      });
-      const name = document.createElement('span');
-      name.className = 'folder-name';
-      name.textContent = r.name + (r.childCount ? `（${r.childCount} 个子文件夹）` : '');
-      name.title = r.name;
-      row.appendChild(cb);
-      row.appendChild(name);
-      container.appendChild(row);
-    });
-    container.scrollTop = scrollTop;
-  }
-
-  function renderFolderTree(container) {
-    const rows = ScopeFolderTree.flattenVisible(scopeFolderRoots, scopeDialogExpanded);
-    renderFolderRows(rows, container);
-  }
-
-  async function openScopeDialog() {
-    if (Search.isBusy()) return;
-    resetScopeIfLibraryChanged();
-    const target = scopeDialogTarget = scopeContext();
-    const cfg = Config.get();
-    scopeDialogChecked = new Set(cfg.scopeFolderIds || []);
-    scopeDialogExpanded = loadScopeExpanded();
-    scopeFolderRoots = [];
-    scopeLocatedIds = new Set();
-    document.querySelectorAll('input[name="scope-mode"]').forEach((r) => {
-      r.checked = r.value === (['custom', 'exclude'].includes(cfg.scopeMode) ? cfg.scopeMode : 'all');
-    });
-    const tree = $('folder-tree');
-    tree.innerHTML = '<p class="hint">读取文件夹列表…</p>';
-    $('btn-scope-add-selected').disabled = true;
-    $('scope-dialog').showModal();
-    $('scope-extra-exclusions').textContent = cfg.scopeExcludeFolderIds.length
-      ? `当前指定范围内另排除了 ${cfg.scopeExcludeFolderIds.length} 个文件夹；点击应用将以本次选择替换完整范围。` : '';
-    try {
-      const roots = await Bridge.getFolderTree();
-      if (!$('scope-dialog').open || target !== scopeDialogTarget || !isScopeContextCurrent(target)) return;
-      scopeFolderRoots = roots;
-      const rows = ScopeFolderTree.flattenVisible(roots, scopeDialogExpanded);
-      console.log(`[Scope] 顶层 ${roots.length} 个，初始显示 ${rows.length} 个文件夹`);
-      if (rows.length === 0) {
-        // 可见行为空说明返回结构完全对不上，把原始结构的关键信息亮出来便于排查
-        const sample = roots.length ? Object.keys(roots[0]).join(', ') : '(空列表)';
-        tree.innerHTML = `<p class="hint">没有读取到文件夹。原始返回 ${roots.length} 项，`
-          + `首项字段: ${esc(sample)}</p>`;
-        return;
-      }
-      renderFolderTree(tree);
-      $('btn-scope-add-selected').disabled = false;
-    } catch (e) {
-      console.error('[Scope] 读取文件夹树失败', e);
-      tree.innerHTML = `<p class="hint" style="color:var(--danger)">读取文件夹失败：${esc(e.message)}</p>`;
-    }
-  }
-
-  async function addSelectedScopeFolders() {
-    const target = scopeDialogTarget;
-    if (!$('scope-dialog').open || !target || !isScopeContextCurrent(target)) return;
-    const button = $('btn-scope-add-selected');
-    button.disabled = true;
-    try {
-      const folders = await eagle.folder.getSelected();
-      if (!$('scope-dialog').open || scopeDialogTarget !== target || !isScopeContextCurrent(target)) return;
-      if (!folders?.length) throw new Error('请先在 Eagle 中选中要加入的文件夹');
-      const selectedIds = folders.map((folder) => folder.id);
-      const ids = ScopeFolderTree.revealFolders(scopeFolderRoots, selectedIds, scopeDialogExpanded);
-      if (ids.length !== new Set(selectedIds).size) throw new Error('选中的文件夹不在当前文件夹列表中，请重新打开搜索范围');
-      ids.forEach((id) => scopeDialogChecked.add(id));
-      scopeLocatedIds = new Set(ids);
-      // 与手动勾选一致：排除模式保留，其他模式切到指定文件夹。
-      if (!document.querySelector('input[name="scope-mode"][value="exclude"]').checked) {
-        document.querySelector('input[name="scope-mode"][value="custom"]').checked = true;
-      }
-      saveScopeExpanded();
-      const tree = $('folder-tree');
-      renderFolderTree(tree);
-      centerFolderRow(tree, ids[0]);
-      toast(`已勾选 ${ids.length} 个 Eagle 当前选中文件夹，点击“应用”后生效`);
-    } catch (error) {
-      if ($('scope-dialog').open && scopeDialogTarget === target && isScopeContextCurrent(target)) toast(error.message, true);
-    } finally {
-      if ($('scope-dialog').open && scopeDialogTarget === target) button.disabled = false;
-    }
-  }
-
-  /* 把文件夹树滚动到让指定行位于可视区中间 */
-  function centerFolderRow(container, id) {
-    const row = container.querySelector?.(`.folder-row[data-folder-id="${CSS.escape(id)}"]`);
-    if (!row) return;
-    const offset = row.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop;
-    container.scrollTop = Math.max(0, offset - (container.clientHeight - row.offsetHeight) / 2);
-  }
-
-  async function applyScopeDialog() {
-    const mode = document.querySelector('input[name="scope-mode"]:checked')?.value || 'all';
-    const ids = ['custom', 'exclude'].includes(mode) ? [...scopeDialogChecked] : [];
-    if (['custom', 'exclude'].includes(mode) && ids.length === 0) {
-      toast('请先在列表中勾选至少一个文件夹', true);
-      return;
-    }
-    const target = scopeDialogTarget;
-    const shouldApply = () => $('scope-dialog').open && scopeDialogTarget === target;
-    $('btn-scope-apply').disabled = true;
-    try {
-      // 选了具体的固定范围即关闭实时跟随，否则跟随会覆盖它；选整个库则保留跟随开关。
-      const stopFollow = mode !== 'all' && Config.get().scopeFollow;
-      const applied = await applySessionScope({ scopeMode: mode, scopeFolderIds: ids, scopeExcludeFolderIds: [],
-        ...(stopFollow ? { scopeFollow: false } : {}) }, target, shouldApply);
-      if (!applied || !shouldApply()) return;
-      $('scope-dialog').close();
-      updateScopeButton();
-      if (stopFollow) toast('已使用固定范围，并关闭“实时跟随 Eagle 选中文件夹”');
-    } catch (error) { toast(error.message, true); }
-    finally { $('btn-scope-apply').disabled = false; }
-  }
-
-  /* 按当前范围设置返回路径集合；整库返回 null（不过滤） */
-  async function resolveSearchScope() {
-    resetScopeIfLibraryChanged();
-    const operation = scopeOperation;
-    const target = scopeContext();
-    const context = await SearchRecipe.currentContext();
-    if (operation !== scopeOperation || !isScopeContextCurrent(target)) throw new Error('搜索范围或页面已改变，请重新搜索');
-    Search.setScopeFilter(context.scopePaths, context.library);
-    rememberFollowed(context.followed, context.followKey);
-    updateScopeButton();
-    $('time-warning').textContent = context.missingDates
-      ? `${context.missingDates} 个素材缺少导入时间，已排除` : '';
-    return context;
-  }
+  const scopeController = createScopeController(() => pluginVisible);
+  const { updateScopeButton, resetSearchScope, pollFollowedFolders, setScopeFollow, resetScopeIfLibraryChanged,
+    scopeContext, isScopeContextCurrent, applySessionScope, openScopeDialog, addSelectedScopeFolders, applyScopeDialog, resolveSearchScope } = scopeController;
 
   // ---------- 视觉检索（以图搜视频 / 以片搜片） ----------
   async function doVisualSearch(payload, label) {
@@ -713,7 +394,7 @@
         const header = `${job.job_id}\n${job.error || ''}\n`;
         detail.textContent = header;
         row.appendChild(detail);
-        const active = ['queued', 'running', 'cancelling'].includes(job.state);
+        let active = ['queued', 'running', 'cancelling'].includes(job.state);
         const action = document.createElement('button');
         action.type = 'button'; action.textContent = active ? '停止此任务' : '仅重试失败项';
         action.hidden = !active;
@@ -744,11 +425,35 @@
           loadingDetails = true;
           detail.textContent = `${header}正在读取文件明细…`;
           try {
-            const record = await Api.indexStatus(job.job_id);
+            const record = await Api.indexStatus(job.job_id, { resultsLimit: 500 });
             const results = record.file_results || [];
-            detail.textContent = `${job.job_id}\n${record.error || ''}\n` + results.map((item) => `${item.state || item.status || 'unknown'}: ${item.path}${item.reason || item.error ? ` — ${item.reason || item.error}` : ''}`).join('\n');
-            if (!active) action.hidden = !results.some((item) => item.retryable);
-            loadedDetails = true;
+            const labels = { indexed: '已索引', skipped: '跳过', failed: '失败', missing: '源文件缺失', not_processed: '未处理' };
+            const priority = { failed: 0, missing: 1, not_processed: 2, skipped: 3 };
+            const counts = record.file_counts || {};
+            const stateOf = (item) => item.state || item.status || 'unknown';
+            const exceptions = [];
+            for (const item of results) {
+              const state = stateOf(item);
+              if (!record.file_counts) counts[state] = (counts[state] || 0) + 1;
+              if (state !== 'indexed') exceptions.push(item);
+            }
+            exceptions.sort((a, b) => (priority[stateOf(a)] ?? 4) - (priority[stateOf(b)] ?? 4));
+            const countsText = Object.entries(labels)
+              .filter(([state]) => counts[state] > 0)
+              .map(([state, label]) => `${label} ${counts[state]}`).join(' · ');
+            const lines = exceptions.slice(0, 500).map((item) =>
+              `${stateOf(item)}: ${item.path}${item.reason || item.error ? ` — ${item.reason || item.error}` : ''}`);
+            const resultCount = record.file_result_count ?? exceptions.length;
+            detail.textContent = [
+              job.job_id, record.error, countsText,
+              record.file_results_truncated || counts.indexed > 0 ? '已省略正常索引项。' : '',
+              resultCount > 500 ? `共 ${resultCount} 条文件明细，显示前 500 条。` : '',
+              ...lines,
+            ].filter(Boolean).join('\n');
+            active = ['queued', 'running', 'cancelling'].includes(record.state || job.state);
+            action.textContent = active ? '停止此任务' : '仅重试失败项';
+            action.hidden = !active && !(record.retryable_count ?? results.some((item) => item.retryable));
+            loadedDetails = !active;
           } catch (error) { detail.textContent = `${header}读取文件明细失败：${error.message}。收起后可重新展开。`; }
           finally { loadingDetails = false; }
         };
@@ -758,19 +463,24 @@
   }
 
   // ---------- 未索引提醒 / 静默自动索引 ----------
+  // 覆盖清单（索引内全部视频路径）体积随库线性增长，开窗、索引完成、自动索引每 10 分钟都会读取。
+  // 索引 revision 未变时复用上次结果；没有 revision 的旧服务每次重新读取。
+  const coverageCache = new Map();
   async function countMissingVideos() {
     const videos = await Bridge.collectLibraryVideos();
-    const indices = await Search.findLibraryIndexes();
-    if (indices.length === 0) {
-      return {
-        indexed: 0, skipped: 0, failed: 0, missing: videos.length, stale: 0,
-      };
-    }
+    const { paths: indices, revisions } = await Search.findLibraryIndexes(undefined, { withRevisions: true });
     const coverages = [];
-    for (const p of indices) {
-      coverages.push(await Api.indexCoverage(p));
+    for (let i = 0; i < indices.length; i += 1) {
+      const p = indices[i];
+      const revision = revisions[i];
+      const cached = coverageCache.get(p);
+      if (revision != null && cached?.revision === revision) { coverages.push(cached.coverage); continue; }
+      const coverage = await Api.indexCoverage(p);
+      if (revision != null) coverageCache.set(p, { revision, coverage });
+      else coverageCache.delete(p);
+      coverages.push(coverage);
     }
-    return Bridge.summarizeIndexCoverage(videos, coverages);
+    return Bridge.summarizeIndexCoverage(videos, coverages, { fileExists: Bridge.libraryVideoFileExists });
   }
 
   async function ensureIndexOutcomeBaseline() {
@@ -791,7 +501,7 @@
   }
 
   function hideResolvedIndexHintForSearch() {
-    if (lastIndexSummary && lastIndexSummary.missing === 0) {
+    if (lastIndexSummary && lastIndexSummary.missing === 0 && !lastIndexSummary.offline) {
       $('index-hint').classList.add('hidden');
     }
   }
@@ -817,6 +527,7 @@
 
       const summary = await countMissingVideos();
       lastIndexSummary = summary;
+      Search.setIndexSummary?.(summary);
 
       const cfg = Config.get();
       const libraryPath = eagle.library.path || '';
@@ -832,9 +543,10 @@
       });
 
       hint.textContent = Bridge.indexHintText(summary);
-      hint.title = hint.textContent ? '检测到新视频，完成增量索引后会自动隐藏' : '';
-      hint.classList.toggle('warn', summary.missing > 0);
-      hint.classList.toggle('hidden', summary.missing === 0);
+      hint.title = summary.missing > 0 ? '检测到新视频，完成增量索引后会更新提示'
+        : summary.offline > 0 ? '磁盘找不到源文件。可在设置页「索引覆盖清单」中定位，再在 Eagle 中检查。' : '';
+      hint.classList.toggle('warn', summary.missing > 0 || summary.offline > 0);
+      hint.classList.toggle('hidden', summary.missing === 0 && !summary.offline);
       hint.classList.remove('legacy-index');
       return { ...summary, newSkipped: delta.skipped, newFailed: delta.failed };
     } catch (e) {
@@ -845,20 +557,23 @@
 
   const AUTO_INDEX_INTERVAL_MS = 10 * 60 * 1000;
   let autoIndexTimer = null;
+  let autoIndexGeneration = 0;
   let pluginVisible = false;
 
   async function autoIndexTick() {
     if (!pluginVisible || !Config.get().autoIndex || Indexer.isRunning()) return;
+    const generation = autoIndexGeneration;
+    const canSubmit = () => generation === autoIndexGeneration && pluginVisible && Config.get().autoIndex && !Search.isBusy();
     try {
       if (!serviceOnline && !(await Service.ensure(setServiceStatus))) return;
-      if (!pluginVisible) return;
+      if (!canSubmit()) return;
       const { missing, stale } = await countMissingVideos();
-      if (!pluginVisible) return;
+      if (!canSubmit()) return;
       if (missing > 0 || stale > 0) {
         console.log(
           `[AutoIndex] 发现 ${missing} 个新视频、${stale} 个失效路径，自动同步索引`,
         );
-        await startIndexing('all', { trigger: 'auto' });
+        await startIndexing('all', { trigger: 'auto', canSubmit });
       }
     } catch (e) {
       console.warn('[AutoIndex] 检查失败', e);
@@ -866,6 +581,7 @@
   }
 
   function applyAutoIndexSetting() {
+    autoIndexGeneration += 1;
     if (autoIndexTimer) {
       clearInterval(autoIndexTimer);
       autoIndexTimer = null;
@@ -1021,16 +737,54 @@
     for (const id of ['btn-preview-topic-add', 'btn-preview-topic-remove', 'btn-preview-topic-score', 'btn-preview-timeline']) {
       $(id).disabled = noPreview;
     }
-    $('btn-preview-exclude-folder').disabled = organizing || excludingFolder || Search.isBusy()
-      || preview.ids.length !== 1 || preview.missing > 0;
+    Search.setFolderExcludeDisabled?.(organizing || excludingFolder || Search.isBusy()
+      || preview.ids.length !== 1 || preview.missing > 0);
     ExampleSearch.updateButtons();
   }
 
   const previewMatches = () => [Search.getActiveMatch()].filter(Boolean);
 
+  async function applyFolderExclusions(folders, target, stillValid) {
+    if (!folders?.length) return false;
+    const config = Config.get();
+    const next = { scopeMode: config.scopeMode, scopeFolderIds: [...config.scopeFolderIds],
+      scopeExcludeFolderIds: [...config.scopeExcludeFolderIds] };
+    // 实时跟随开启时记为另排除，跟随的文件夹变化后仍生效；否则整个库改为排除模式。
+    if (!config.scopeFollow && next.scopeMode === 'all') next.scopeMode = 'exclude';
+    const ids = !config.scopeFollow && next.scopeMode === 'exclude' ? next.scopeFolderIds : next.scopeExcludeFolderIds;
+    folders.forEach((folder) => { if (folder?.id && !ids.includes(folder.id)) ids.push(folder.id); });
+    if (!(await applySessionScope(next, target, stillValid))) return false;
+    toast(folders.length === 1
+      ? `已排除「${folders[0].path}」及其子文件夹`
+      : `已排除该素材所在的全部 ${folders.length} 个文件夹及其子文件夹`);
+    return true;
+  }
+
+  async function excludePreviewFolders(folders, itemId) {
+    if (organizing || excludingFolder || Search.isBusy() || !folders?.length) return;
+    const target = scopeContext();
+    const stillValid = () => {
+      const selection = Bridge.selectionTargets(previewMatches());
+      return isScopeContextCurrent(target) && selection.ids.length === 1 && selection.ids[0] === itemId && !selection.missing;
+    };
+    if (!stillValid()) return;
+    excludingFolder = true;
+    updateSelectionActions();
+    try {
+      const current = await Bridge.smallestItemFolders(itemId);
+      if (!stillValid()) return;
+      if (!folders.every((folder) => current.some((value) => value.id === folder.id))
+          || (folders.length > 1 && folders.length !== current.length)) {
+        throw new Error('素材所属文件夹已变化，请重新选择');
+      }
+      await applyFolderExclusions(folders, target, stillValid);
+    } catch (error) { Search.refreshFolders?.(); toast(error.message, true); }
+    finally { excludingFolder = false; updateSelectionActions(); }
+  }
+
   /* getMatches：已选片段或当前预览片段；处理期间对象变化即放弃。 */
   async function excludeSelectedFolder(getMatches = () => Search.getSelectedMatches()) {
-    const button = getMatches === previewMatches ? $('btn-preview-exclude-folder') : $('btn-selection-exclude-folder');
+    const button = $('btn-selection-exclude-folder');
     if (button.disabled) return;
     const target = scopeContext();
     const itemId = Bridge.selectionTargets(getMatches()).ids[0];
@@ -1044,23 +798,27 @@
     try {
       const folders = await Bridge.smallestItemFolders(itemId);
       if (!stillSelected()) return;
-      let folder = folders[0];
+      let chosen = [folders[0]];
       if (folders.length > 1) {
-        folder = await new Promise((resolve) => {
+        chosen = await new Promise((resolve) => {
           dialog = document.createElement('dialog');
           dialog.className = 'warehouse-batch-dialog';
           dialog.id = 'exclude-folder-dialog';
           const heading = document.createElement('h3');
-          heading.textContent = '素材属于多个最小文件夹，请选择要排除的一个';
+          heading.textContent = '素材属于多个最小文件夹，请选择要排除的文件夹';
           dialog.appendChild(heading);
           const list = document.createElement('div');
           list.className = 'exclude-folder-options';
           folders.forEach((candidate) => {
-            const button = document.createElement('button');
-            button.type = 'button'; button.textContent = candidate.path;
-            button.addEventListener('click', () => { resolve(candidate); dialog.close(); });
-            list.appendChild(button);
+            const optionBtn = document.createElement('button');
+            optionBtn.type = 'button'; optionBtn.textContent = candidate.path;
+            optionBtn.addEventListener('click', () => { resolve([candidate]); dialog.close(); });
+            list.appendChild(optionBtn);
           });
+          const allBtn = document.createElement('button');
+          allBtn.type = 'button'; allBtn.textContent = `排除全部（${folders.length} 个文件夹）`;
+          allBtn.addEventListener('click', () => { resolve(folders); dialog.close(); });
+          list.appendChild(allBtn);
           dialog.appendChild(list);
           const cancel = document.createElement('button');
           cancel.textContent = '取消'; cancel.type = 'button';
@@ -1069,15 +827,8 @@
           dialog.appendChild(cancel); document.body.appendChild(dialog); dialog.showModal();
         });
       }
-      if (!folder || !stillSelected()) return;
-      const config = Config.get();
-      const next = { scopeMode: config.scopeMode, scopeFolderIds: [...config.scopeFolderIds],
-        scopeExcludeFolderIds: [...config.scopeExcludeFolderIds] };
-      // 实时跟随开启时记为另排除，跟随的文件夹变化后仍生效；否则整个库改为排除模式。
-      if (!config.scopeFollow && next.scopeMode === 'all') next.scopeMode = 'exclude';
-      const ids = !config.scopeFollow && next.scopeMode === 'exclude' ? next.scopeFolderIds : next.scopeExcludeFolderIds;
-      if (!ids.includes(folder.id)) ids.push(folder.id);
-      if (await applySessionScope(next, target, stillSelected)) toast(`已排除「${folder.path}」及其子文件夹`);
+      if (!chosen?.length || !stillSelected()) return;
+      await applyFolderExclusions(chosen, target, stillSelected);
     } catch (error) { toast(error.message, true); }
     finally { dialog?.remove(); excludingFolder = false; updateSelectionActions(); }
   }
@@ -1120,6 +871,10 @@
       $('organize-status').textContent = `完成：成功 ${result.success} 个，失败 ${result.failed} 个，失效跳过 ${result.missing + selection.missing} 个。`
         + (result.folderId ? `新文件夹：${name}。` : '')
         + (result.failed ? '\n成功项已保留，可仅重试失败项：\n' + result.items.filter((item) => item.status !== 'success').map((item) => `${item.name}：${item.reason}`).join('\n') : '');
+      if (result.success && selection.kind === 'folder') {
+        Search.refreshFolders?.();
+      }
+      if (result.success && selection.kind === 'tag') Search.refreshTags?.();
       if (result.failed) {
         $('organize-submit').textContent = '仅重试失败项';
         $('organize-submit').disabled = false;
@@ -1178,15 +933,33 @@
     Shortcuts.register('ctrl+/', () => {
       showShortcutsHelp();
     }, { description: '显示快捷键帮助' });
+
+    // 以下按键由结果网格、预览与收录弹窗各自处理，这里只登记说明，供帮助分组显示。
+    if (Shortcuts.describe) {
+      [['Esc', '依次关闭菜单 → 收起预览 → 清空选择'], ['← / →', '切换预览片段；未预览时移动并选中'], ['↑ / ↓', '按列移动或切换预览'], ['Shift + 方向键', '扩展选择'],
+        ['Enter', '打开预览'], ['空格', '播放 / 暂停；未预览时勾选当前卡片'], [', / .', '逐帧后退 / 前进'],
+        ['S', '把预览片段添加到主题'], ['X', '不要这类（反馈结果中）'],
+        ['Ctrl + Z', '撤销最近一次收录或改分']].forEach(([keys, text]) => Shortcuts.describe(keys, text, 'results'));
+      [['← / →', '切换片段'], ['↑ / ↓', '调整 0.1 分'], ['Ctrl + ↑ / ↓', '调整 1 分'], ['1 – 5', '输入框外快速填分']]
+        .forEach(([keys, text]) => Shortcuts.describe(keys, text, 'manualAdd'));
+    }
   }
 
   function showShortcutsHelp() {
-    const keyLabel = (key) => ({ ctrl: 'Ctrl', escape: 'Esc' }[key] || key.toUpperCase());
+    const keyLabel = (key) => ({ ctrl: 'Ctrl', escape: 'Esc', shift: 'Shift', alt: 'Alt' }[key] || key.toUpperCase());
+    const scopes = [['global', '全局'], ['results', '结果与审片'], ['manualAdd', '人工收录与评分']];
+    const entries = [...Shortcuts.getAll(), ...(Shortcuts.getDocs ? Shortcuts.getDocs() : [])];
+    const row = (s) => h('div', { className: 'shortcut-item' },
+      h('span', { className: 'shortcut-keys' }, s.display
+        ? h('kbd', { text: s.display })
+        : s.shortcut.split('+').map((key, i) => [i ? ' + ' : null, h('kbd', { text: keyLabel(key) })])),
+      h('span', { text: s.description }));
     const dialog = h('dialog', { className: 'shortcuts-help-dialog' },
       h('h3', { text: '快捷键列表' }),
-      h('div', { className: 'shortcuts-list' }, Shortcuts.getAll().map((s) => h('div', { className: 'shortcut-item' },
-        h('span', { className: 'shortcut-keys' }, s.shortcut.split('+').map((key, i) => [i ? ' + ' : null, h('kbd', { text: keyLabel(key) })])),
-        h('span', { text: s.description })))),
+      h('div', { className: 'shortcuts-list' }, scopes.map(([scope, title]) => {
+        const items = entries.filter((s) => (s.scope || 'global') === scope);
+        return items.length ? [h('h4', { className: 'shortcuts-group', text: title }), items.map(row)] : null;
+      })),
       h('div', { className: 'dialog-actions' },
         h('button', { type: 'button', text: '关闭', onclick: () => dialog.close() })));
     document.body.appendChild(dialog);
@@ -1198,10 +971,12 @@
   function wireEvents() {
     const menus = [...document.querySelectorAll('.compact-menu')];
     const filterMenu = $('result-filter-menu');
+    const colorMenu = $('color-menu');
     const positionFilterMenu = () => {
-      if (!filterMenu.open) return;
-      const content = filterMenu.querySelector('.menu-content');
-      const anchor = filterMenu.querySelector('summary').getBoundingClientRect();
+      const menu = [filterMenu, colorMenu].find((item) => item.open);
+      if (!menu) return;
+      const content = menu.querySelector('.menu-content');
+      const anchor = menu.querySelector('summary').getBoundingClientRect();
       const top = Math.min(anchor.bottom + 7, window.innerHeight - 120);
       content.style.left = `${Math.max(12, Math.min(anchor.right - content.offsetWidth, window.innerWidth - content.offsetWidth - 12))}px`;
       content.style.top = `${top}px`;
@@ -1240,21 +1015,22 @@
     });
     window.addEventListener('resize', closeContextMenu);
     window.addEventListener('blur', closeContextMenu);
-    document.addEventListener('search-context', () => { scopeContextGeneration += 1; closeContextMenu(); });
+    document.addEventListener('search-context', () => { scopeController.invalidateContext(); closeContextMenu(); });
+    document.addEventListener('result-scope-changed', updateScopeButton);
     document.addEventListener('search-scope-clear', () => resetSearchScope());
     $('scope-follow').addEventListener('change', (event) => setScopeFollow(event.target.checked));
     $('topic-scope-follow').addEventListener('change', (event) => setScopeFollow(event.target.checked));
-    setInterval(pollFollowedFolders, FOLLOW_POLL_MS);
+    setInterval(pollFollowedFolders, scopeController.pollInterval);
     window.addEventListener('focus', () => pollFollowedFolders());
     document.addEventListener('search-busy', closeContextMenu);
     menus.forEach((menu) => {
       menu.addEventListener('toggle', () => {
         if (menu.open) menus.forEach((other) => { if (other !== menu) other.open = false; });
         else if (menu === selectionMenu) resetContextMenu();
-        if (menu === filterMenu) positionFilterMenu();
+        if (menu === filterMenu || menu === colorMenu) positionFilterMenu();
       });
       menu.addEventListener('click', (event) => {
-        if (event.target.closest('button') && menu.id !== 'result-filter-menu') menu.open = false;
+        if (event.target.closest('button') && menu !== filterMenu && menu !== colorMenu) menu.open = false;
       });
     });
     document.addEventListener('click', (event) => {
@@ -1267,16 +1043,50 @@
         menu.querySelector('summary').focus();
       }
     });
+    // 代理按钮（选中操作栏、预览区主按钮）：点击转发到原按钮，可用与隐藏状态随原按钮同步。
+    const proxies = [...document.querySelectorAll('[data-proxy]')];
+    const syncProxy = (proxy) => {
+      const target = $(proxy.dataset.proxy);
+      if (!target) return;
+      proxy.disabled = target.disabled;
+      proxy.classList.toggle('hidden', target.classList.contains('hidden'));
+    };
+    const proxyObserver = new MutationObserver((records) => {
+      records.forEach((record) => proxies.filter((proxy) => proxy.dataset.proxy === record.target.id).forEach(syncProxy));
+    });
+    proxies.forEach((proxy) => {
+      const target = $(proxy.dataset.proxy);
+      if (!target) return;
+      proxyObserver.observe(target, { attributes: true, attributeFilter: ['disabled', 'class'] });
+      syncProxy(proxy);
+      proxy.addEventListener('click', () => { if (!target.disabled) target.click(); });
+    });
+    // 预览区快捷键提示：可关闭，按本机记忆。
+    const keyHint = $('preview-key-hint');
+    try { if (localStorage.getItem('eagle-semantic-key-hint') === 'off') keyHint?.classList.add('hidden'); } catch { /* 会话内显示 */ }
+    $('preview-key-hint-close')?.addEventListener('click', () => {
+      keyHint.classList.add('hidden');
+      try { localStorage.setItem('eagle-semantic-key-hint', 'off'); } catch { /* 会话内隐藏 */ }
+    });
+    // 清空搜索：取消等待中的搜索，清掉搜索词与结果，回到引导页。
+    $('btn-query-clear')?.addEventListener('click', () => {
+      if (Search.isCancellable?.()) Search.cancel();
+      if (Search.isBusy()) { toast('正在处理其他任务，请稍候', true); return; }
+      $('query').value = '';
+      toggleHistoryPanel(false);
+      try { Search.restoreState(null); } catch (error) { toast(error.message, true); }
+      $('query').focus();
+    });
     Search.setSelectionHandler(updateSelectionActions);
+    Search.setFolderExcludeHandler?.(excludePreviewFolders);
     $('btn-clear-selection').addEventListener('click', () => Search.clearSelection());
     document.addEventListener('search-busy', updateSelectionActions);
     $('btn-selection-tag').addEventListener('click', () => openOrganize('tag'));
     $('btn-selection-folder').addEventListener('click', () => openOrganize('folder'));
     $('btn-selection-exclude-folder').addEventListener('click', () => excludeSelectedFolder());
     $('btn-preview-tag').addEventListener('click', () => openOrganize('tag', previewMatches()));
-    $('btn-preview-exclude-folder').addEventListener('click', () => excludeSelectedFolder(previewMatches));
     // 预览区「⋯」：预览区会裁剪溢出，菜单 fixed 定位贴在按钮下方（空间不足时翻到上方）。
-    const previewMenus = [$('preview-more-menu'), $('continuation-menu')];
+    const previewMenus = [$('preview-more-menu'), $('continuation-menu'), $('preview-find-menu')].filter(Boolean);
     const closePreviewMenu = () => previewMenus.forEach((menu) => { menu.open = false; });
     document.addEventListener('preview-change', () => { closePreviewMenu(); updateSelectionActions(); });
     previewMenus.forEach((menu) => menu.addEventListener('toggle', () => {
@@ -1292,8 +1102,8 @@
     $('preview-panel').addEventListener('scroll', closePreviewMenu, { passive: true });
     $('inspector').addEventListener('scroll', closePreviewMenu, { passive: true });
     window.addEventListener('resize', closePreviewMenu);
-    $('btn-preview-topic-add').addEventListener('click', () => {
-      try { ManualAdd.openFor(previewMatches()); } catch (error) { toast(error.message, true); }
+    $('btn-preview-topic-add').addEventListener('click', async () => {
+      try { await ManualAdd.openFor(previewMatches()); } catch (error) { toast(error.message, true); }
     });
     $('btn-preview-folder').addEventListener('click', () => openOrganize('folder', previewMatches()));
     const timelineName = () => Warehouse.getCurrentName() || Search.getLastQuery() || '语义搜索片段';
@@ -1310,9 +1120,12 @@
     $('organize-form').addEventListener('submit', submitOrganize);
     $('organize-cancel').addEventListener('click', () => $('organize-dialog').close());
     $('organize-dialog').addEventListener('cancel', (event) => { if (organizing) event.preventDefault(); });
-    $('btn-search').addEventListener('click', doSearch);
+    $('btn-search').addEventListener('click', () => {
+      if (Search.isCancellable?.()) { Search.cancel(); return; }
+      doSearch();
+    });
     $('query').addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && !$('btn-search').disabled) {
+      if (e.key === 'Enter' && !$('btn-search').disabled && !Search.isBusy()) {
         toggleHistoryPanel(false);
         doSearch();
       } else if (e.key === 'ArrowDown' && !historyPanelVisible()) {
@@ -1417,6 +1230,8 @@
     if (Config.getLoadError?.()) toast(Config.getLoadError(), true, 10000);
     applyTheme();
     Search.bindDom();
+    if (typeof EditProjects !== 'undefined') EditProjects.init(scopeController);
+    if (typeof ShotTools !== 'undefined') ShotTools.init();
     MediaDrag.init({ toast });
     Warehouse.init({ toast, canSearch: () => serviceOnline && !Indexer.isRunning() });
     LayoutPanels.init();
@@ -1483,9 +1298,9 @@
     pluginVisible = true;
     WarehouseNavigation.save();
     resetScopeIfLibraryChanged();
-    const scopeAtShow = scopeOperation;
+    const scopeAtShow = scopeController.operation;
     Promise.resolve(WarehouseNavigation.show()).then(() => {
-      if (!pluginVisible || scopeAtShow !== scopeOperation) return;
+      if (!pluginVisible || scopeAtShow !== scopeController.operation) return;
       return applySessionScope(Config.get(), scopeContext(), () => pluginVisible, null, false);
     }).catch((error) => toast(`恢复搜索范围失败：${error.message}`, true));
     setServiceStatus('starting', '加载搜索服务…');
@@ -1501,17 +1316,19 @@
   eagle.onPluginRun(() => {
     if (!document.hidden) showPlugin();
   });
-  function closePlugin({ immediate = false } = {}) {
+  function closePlugin({ unloading = false } = {}) {
     windowShown = false;
+    try { if (typeof EditProjects !== 'undefined') EditProjects.flushSignals(); }
+    catch (error) { console.warn('[EditProjects] 关闭时保存行为失败', error); }
     if (!pluginReady) return;
     pluginVisible = false;
     applyAutoIndexSetting();
-    setServiceStatus('offline', immediate ? '插件退出，正在释放搜索服务' : '窗口已关闭，30秒内重开将保留模型');
-    Service.suspend({ immediate }).catch((error) => console.warn('[Service] 关闭失败', error));
+    setServiceStatus('offline', '窗口已关闭，30秒内重开将保留模型');
+    Service.suspend({ unloading }).catch((error) => console.warn('[Service] 关闭失败', error));
   }
-  eagle.onPluginHide(closePlugin);
-  eagle.onPluginBeforeExit(() => closePlugin({ immediate: true }));
-  window.addEventListener('beforeunload', () => closePlugin({ immediate: true }));
+  eagle.onPluginHide(() => closePlugin({ unloading: false }));
+  eagle.onPluginBeforeExit(() => closePlugin({ unloading: true }));
+  window.addEventListener('beforeunload', () => closePlugin({ unloading: true }));
 
   eagle.onThemeChanged(() => applyTheme());
 

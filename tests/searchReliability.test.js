@@ -15,7 +15,7 @@ class Element {
   play() { this.playCount = (this.playCount || 0) + 1; return Promise.resolve(); }
 }
 // 媒体播放已拆到 previewPlayer.js，需先于 search.js 在同一上下文加载。
-const source = fs.readFileSync(path.join(__dirname, '..', 'js', 'previewPlayer.js'), 'utf8')
+const source = ['thumbLoader', 'fileDedup', 'previewInspector', 'previewPlayer'].map((name) => fs.readFileSync(path.join(__dirname, '..', 'js', name + '.js'), 'utf8')).join('\n')
   + fs.readFileSync(path.join(__dirname, '..', 'js', 'search.js'), 'utf8');
 const deferred = [];
 const inputs = new Map(['threshold', 'threshold-val'].map((id) => [id, { value: '11', textContent: '11' }]));
@@ -60,7 +60,7 @@ const injection = `
     setup(matches) { lastMatches = matches; displayList = matches.map((_, i) => i);
       el.previewVideo = new Element(); el.previewInfo = new Element();
       el.previewStatus = new Element(); el.previewRetry = new Element();
-      el.previewPanel = new Element(); el.btnLocate = new Element(); },
+      el.previewPanel = new Element(); },
     buildCard, buildGroup, computeDisplayList, openPreview, closePreview, startHoverPreview, stopHoverPreview, hover: player.hover, el,
     setResults(root) { el.results = root; },
     simulateRestore(total) {

@@ -84,7 +84,8 @@ const WarehouseUpdates = (() => {
       const error = node('p', 'error'); error.setAttribute('role', 'alert');
       const close = node('button', '', '关闭'); close.type = 'button';
       let pending = false;
-      const versions = archive.entryHistory(entry.id);
+      const versions = await archive.entryHistoryAsync(entry.id);
+      if (!currentNavigation(navigation)) return;
       if (!versions.length) dialog.appendChild(node('p', 'hint', '暂无可读取的主题历史版本。'));
       for (const version of versions) {
         const row = node('div', 'topic-history-row');
@@ -135,8 +136,8 @@ const WarehouseUpdates = (() => {
       dialog.append(error, close); document.body.appendChild(dialog); dialog.showModal();
     }
 
-    /* 新素材命中提示：按库保存最近一次检查结果，只在主题 updatedAt 未变时显示（更新后自然失效）。 */
-    const newHits = new Map(); // normalizedLibrary -> Map(entryId -> { hits, videos, updatedAt })
+    /* 主题人工收录和移除只更新 revision，也会改变剩余的新命中数。 */
+    const newHits = new Map();
     let autoCheck = null;
 
     function ownedEntries(library) {
@@ -146,13 +147,13 @@ const WarehouseUpdates = (() => {
 
     function recordNewHits(library, found) {
       newHits.set(SearchRecipe.normalize(library), new Map(found.map(({ entry, hits, videos }) =>
-        [entry.id, { hits, videos, updatedAt: entry.updatedAt }])));
+        [entry.id, { hits, videos, updatedAt: entry.updatedAt, revision: entry.revision || 0 }])));
       WarehouseNavigation.refresh();
     }
 
     function newHitsFor(entry) {
       const hit = newHits.get(SearchRecipe.normalize(eagle.library.path))?.get(entry.id);
-      return hit && hit.updatedAt === entry.updatedAt ? hit : null;
+      return hit && hit.updatedAt === entry.updatedAt && hit.revision === (entry.revision || 0) ? hit : null;
     }
 
     /* 检查结果缓存：主题、新素材集合、索引版本和设置都未变时，重开窗口直接复用上次结果，
@@ -180,7 +181,7 @@ const WarehouseUpdates = (() => {
       const cfg = Config.get();
       const searchConfig = JSON.stringify(SEARCH_CONFIG_KEYS.map((name) => cfg[name] ?? null));
       return require('crypto').createHash('sha1')
-        .update([entry.updatedAt, indexSig, searchConfig, ...[...fresh].sort()].join('\n'))
+        .update([entry.updatedAt, entry.revision || 0, indexSig, searchConfig, ...[...fresh].sort()].join('\n'))
         .digest('hex');
     }
 
@@ -211,63 +212,75 @@ const WarehouseUpdates = (() => {
       const previous = cacheAll[libraryKey] || {};
       const cache = {};
       let indexSig;
-      for (const [index, entry] of owned.entries()) {
-        if (isStopped() || library !== eagle.library.path) break;
-        onProgress(index, owned.length, entry);
-        const since = Date.parse(entry.updatedAt);
-        if (!Number.isFinite(since)) { skipped.push(`${entry.name}（没有更新时间）`); continue; }
-        const fresh = new Set();
-        for (const item of imports) {
-          if (item.time <= since) break;
-          fresh.add(item.path);
-        }
-        if (!fresh.size) continue;
-        if (indexSig === undefined) indexSig = await indexSignature();
-        const key = indexSig ? checkKey(entry, fresh, indexSig) : null;
-        const cached = key && previous[entry.id]?.key === key ? previous[entry.id] : null;
-        if (cached) cache[entry.id] = cached;
-        if (cached && useCache) {
-          if (cached.hits) {
-            const item = { entry, hits: cached.hits, videos: cached.videos };
-            found.push(item);
-            onFound(item);
+      let reader;
+      try {
+        for (const [index, entry] of owned.entries()) {
+          if (isStopped() || library !== eagle.library.path) break;
+          onProgress(index, owned.length, entry);
+          const since = Date.parse(entry.updatedAt);
+          if (!Number.isFinite(since)) { skipped.push(`${entry.name}（没有更新时间）`); continue; }
+          const fresh = new Set();
+          for (const item of imports) {
+            if (item.time <= since) break;
+            fresh.add(item.path);
           }
-          continue;
+          if (!fresh.size) continue;
+          if (indexSig === undefined) indexSig = await indexSignature();
+          const key = indexSig ? checkKey(entry, fresh, indexSig) : null;
+          const cached = key && previous[entry.id]?.key === key ? previous[entry.id] : null;
+          if (cached) cache[entry.id] = cached;
+          if (cached && useCache) {
+            if (cached.hits) {
+              const item = { entry, hits: cached.hits, videos: cached.videos };
+              found.push(item);
+              onFound(item);
+            }
+            continue;
+          }
+          await archive.hydrateEntry(entry, ['recipe']);
+          const recipe = entry.recipe;
+          if (!recipe) { skipped.push(`${entry.name}（旧主题缺少搜索条件）`); continue; }
+          if (recipe.refinement) { skipped.push(`${entry.name}（固定候选的继续搜索不扩展新素材）`); continue; }
+          let result;
+          try { result = await Search.probe(recipe, fresh, signal ? { signal } : undefined); }
+          catch (error) {
+            if (error.name === 'AbortError' || isStopped()) break;
+            skipped.push(`${entry.name}（${error.message}）`); continue;
+          }
+          searched += 1;
+          let counts;
+          try {
+            if (isStopped() || library !== eagle.library.path) break;
+            reader ||= archive.createBatch(new Map());
+            counts = await reader.countNewMatches(entry, result.matches);
+          } catch (error) {
+            skipped.push(`${entry.name}（${error.message}）`); continue;
+          }
+          if (isStopped() || library !== eagle.library.path) break;
+          if (key) cache[entry.id] = { key, ...counts };
+          if (!counts.hits) continue;
+          const item = { entry, ...counts };
+          found.push(item);
+          onFound(item);
         }
-        await archive.hydrateEntry(entry);
-        const recipe = entry.recipe;
-        if (!recipe) { skipped.push(`${entry.name}（旧主题缺少搜索条件）`); continue; }
-        if (recipe.refinement) { skipped.push(`${entry.name}（固定候选的继续搜索不扩展新素材）`); continue; }
-        let result;
-        try { result = await Search.probe(recipe, fresh, signal ? { signal } : undefined); }
-        catch (error) {
-          if (error.name === 'AbortError' || isStopped()) break;
-          skipped.push(`${entry.name}（${error.message}）`); continue;
-        }
-        searched += 1;
-        const known = ArchiveStore.sceneLookup([...(entry.matches || []),
-          ...(entry.removedMatches || []).map((record) => record.match)]);
-        const hits = result.matches.filter((match) => known(match) === undefined);
-        const videoCount = new Set(hits.map((match) => match.eagleItemId)).size;
-        if (key) cache[entry.id] = { key, hits: hits.length, videos: videoCount };
-        if (!hits.length) continue;
-        const item = { entry, hits: hits.length, videos: videoCount };
-        found.push(item);
-        onFound(item);
-      }
+      } finally { await reader?.close(); }
       // 中途停止时保留未扫描主题的旧缓存；完整扫描后只留现存主题。
       cacheAll[libraryKey] = isStopped() ? { ...previous, ...cache } : cache;
       writeCheckCache(cacheAll);
       return { found, skipped, searched, total: owned.length, library };
     }
 
-    /* 自动检查：索引完成或开窗后在后台运行；任何搜索开始或手动检查时立即中止，不弹窗。 */
+    /* 自动检查：索引完成或开窗后在后台运行；任何搜索或灵感抽取开始、手动检查时立即中止，不弹窗。 */
     async function autoCheckNewMaterials() {
-      if (autoCheck || !Config.get().autoCheckNew || !hooks.canSearch() || Search.isBusy() || updating || copying) return;
+      const drawing = typeof EditProjects !== 'undefined' && !!EditProjects.isBusy?.();
+      if (autoCheck || !Config.get().autoCheckNew || !hooks.canSearch() || Search.isBusy() || drawing || updating || copying) return;
       const controller = new AbortController();
-      const stop = () => { if (Search.isBusy()) controller.abort(); };
+      const stop = () => {
+        if (Search.isBusy() || (typeof EditProjects !== 'undefined' && EditProjects.isBusy?.())) controller.abort();
+      };
       autoCheck = controller;
       document.addEventListener('search-busy', stop);
+      document.addEventListener('project-draw-busy', stop);
       try {
         const result = await scanNewMaterials({ isStopped: () => controller.signal.aborted, signal: controller.signal, useCache: true });
         if (controller.signal.aborted || result.library !== eagle.library.path) return;
@@ -279,6 +292,7 @@ const WarehouseUpdates = (() => {
         console.warn('[自动检查新素材] 未完成：', error);
       } finally {
         document.removeEventListener('search-busy', stop);
+        document.removeEventListener('project-draw-busy', stop);
         autoCheck = null;
       }
     }
@@ -357,7 +371,7 @@ const WarehouseUpdates = (() => {
       return { result, matches, previous, updated };
     }
 
-    /* 批量更新：串行重放范围内主题，汇总变化后由用户勾选一次写入；每个主题独立原子提交。 */
+    /* 批量更新：后台预计算并暂存变化，用户确认后一次提交选中的主题。 */
     async function batchUpdate({ label, include = () => true }) {
       checkIdle();
       if (!hooks.canSearch()) throw new Error('搜索服务未就绪或正在建索引，请稍后更新');
@@ -371,7 +385,7 @@ const WarehouseUpdates = (() => {
       const navigation = beginNavigation();
       const dialog = node('dialog', 'topic-changes-dialog');
       dialog.id = 'batch-update-dialog';
-      const status = node('p', 'topic-changes-summary', `将按各自保存的搜索条件依次重新搜索 ${targets.length} 个主题。`);
+      const status = node('p', 'topic-changes-summary', `将按各自保存的搜索条件重新搜索 ${targets.length} 个主题。`);
       status.id = 'batch-update-status'; status.setAttribute('aria-live', 'polite');
       const list = node('div', 'topic-changes-lists');
       const error = node('p', 'error'); error.setAttribute('role', 'alert');
@@ -380,12 +394,14 @@ const WarehouseUpdates = (() => {
       const primary = node('button', 'primary', '开始'); primary.id = 'batch-update-start'; primary.type = 'button';
       actions.append(cancel, primary);
       dialog.append(node('h2', '', `${label} · 批量更新`),
-        node('p', 'hint', '先逐个计算变化，全部完成后再勾选要写入的主题；未勾选的不改动。人工片段照常保留，无变化的主题不写入。'),
+        node('p', 'hint', '计算完成后勾选要应用的主题。人工片段照常保留，无变化的主题不写入。'),
         status, list, error, actions);
       document.body.appendChild(dialog);
 
       let stage = 'confirm'; // confirm → running → review → writing → done
       let stopped = false;
+      let writer;
+      const controller = new AbortController();
       const changed = []; const unchanged = []; const failed = []; const skipped = [];
       const succeeded = [];
       let done = null;
@@ -398,41 +414,41 @@ const WarehouseUpdates = (() => {
           ...skipped.map(({ entry, message }) => node('p', 'hint', `「${entry.name}」：${message}`)));
         return details;
       };
-      const finish = () => {
+      const finish = async () => {
+        if (succeeded.length && currentNavigation(navigation)) {
+          try {
+            const data = await archive.listAsync();
+            if (currentNavigation(navigation)) { hooks.setData(data); hooks.renderCards(); }
+          } catch (failure) { hooks.toast(`更新已保存，仓库列表刷新失败：${failure.message}`, true, 6500); }
+        }
         stage = 'done';
         updating = false; syncSceneActions();
-        const notComputed = targets.length - changed.length - unchanged.length - failed.length - skipped.length;
+        const notComputed = targets.length - changed.length - unchanged.length - failed.filter((item) => !item.writing).length - skipped.length;
         const unwritten = changed.length - succeeded.length - failed.filter((item) => item.writing).length;
         const text = `成功 ${succeeded.length} · 无变化 ${unchanged.length} · 失败 ${failed.length}`
           + (skipped.length ? ` · 跳过 ${skipped.length}` : '')
           + (unwritten > 0 ? ` · 未写入 ${unwritten}` : '') + (notComputed > 0 ? ` · 未计算 ${notComputed}` : '');
         status.textContent = `${stopped ? '已停止。' : '批量更新结束。'}${text}`;
-        list.replaceChildren(...succeeded.map(({ entry, saved }) =>
-          node('p', '', `「${entry.name}」：${saved.matches.length} 个片段，新增 ${saved.newKeys.length}`)));
+        list.replaceChildren(...succeeded.map(({ entry, count, newCount }) =>
+          node('p', '', `「${entry.name}」：${count} 个片段，新增 ${newCount}`)));
         const failures = failureList(); if (failures) list.appendChild(failures);
         cancel.hidden = true; primary.hidden = false; primary.disabled = false; primary.textContent = '关闭';
         primary.onclick = () => dialog.close();
         primary.focus();
-        if (succeeded.length) {
-          if (currentNavigation(navigation)) {
-            try { hooks.setData(archive.list()); hooks.renderCards(); }
-            catch (failure) { hooks.toast(`更新已保存，仓库列表刷新失败：${failure.message}`, true, 6500); }
-          }
-          hooks.toast(`批量更新：${text}`, failed.length > 0, 6500);
-        }
+        if (succeeded.length) hooks.toast(`批量更新：${text}`, failed.length > 0, 6500);
       };
       const review = () => {
         stage = 'review';
         list.replaceChildren();
-        if (!changed.length) { finish(); return; }
+        if (!changed.length) { void finish(); return; }
         status.textContent = `${stopped ? '已停止，' : ''}${changed.length} 个主题有变化，无变化 ${unchanged.length}，失败 ${failed.length}`
           + (skipped.length ? `，跳过 ${skipped.length}` : '') + '。勾选后应用：';
         const boxes = changed.map((item) => {
           const row = node('label', 'batch-update-row');
           const box = node('input'); box.type = 'checkbox'; box.checked = true;
-          const { added, removed, manual } = item.changes;
-          row.append(box, node('span', '', `「${item.entry.name}」：${item.previous.matches.length} → ${item.updated.matches.length} 个片段 · 新增 ${added.length} · 消失 ${removed.length}`
-            + (manual.length ? ` · 人工保留 ${manual.length}` : '')));
+          const { prevCount, nextCount, addedCount, removedCount, manualCount } = item.stats;
+          row.append(box, node('span', '', `「${item.entry.name}」：${prevCount} → ${nextCount} 个片段 · 新增 ${addedCount} · 消失 ${removedCount}`
+            + (manualCount ? ` · 人工保留 ${manualCount}` : '')));
           list.appendChild(row);
           return box;
         });
@@ -447,42 +463,92 @@ const WarehouseUpdates = (() => {
           const selected = changed.filter((_, index) => boxes[index].checked);
           stage = 'writing'; cancel.disabled = true; primary.disabled = true;
           boxes.forEach((box) => { box.disabled = true; });
-          for (const [index, item] of selected.entries()) {
-            status.textContent = `正在写入 ${index + 1}/${selected.length}：${item.entry.name}`;
-            try {
-              if (!currentNavigation(navigation)) throw new Error('素材库或当前页面已切换，未写入更新结果');
-              const saved = await archive.replace(item.updated, item.entry.updatedAt);
-              succeeded.push({ entry: item.entry, saved });
-            } catch (failure) { failed.push({ entry: item.entry, message: failure.message, writing: true }); }
+          status.textContent = `正在写入 ${selected.length} 个主题…`;
+          try {
+            if (!currentNavigation(navigation)) throw new Error('素材库或当前页面已切换，未写入更新结果');
+            const byId = new Map(selected.map(({ entry }) => [entry.id, entry]));
+            const result = await writer.replaceBatch([...byId.keys()]);
+            succeeded.push(...result.succeeded.map((item) => ({ ...item, entry: byId.get(item.id) })));
+            failed.push(...result.failed.map((item) => ({ entry: byId.get(item.id), message: item.message, writing: true })));
+          } catch (failure) {
+            failed.push(...selected.map(({ entry }) => ({ entry, message: failure.message, writing: true })));
           }
-          finish();
+          await finish();
         };
       };
       const run = async () => {
         stage = 'running'; updating = true; syncSceneActions();
         cancel.textContent = '停止'; primary.hidden = true;
-        for (const [index, entry] of targets.entries()) {
-          if (stopped) break;
-          if (!currentNavigation(navigation)) { error.textContent = '素材库或当前页面已切换，已停止'; stopped = true; break; }
-          if (!hooks.canSearch()) { error.textContent = '搜索服务离线或开始建索引，已停止'; stopped = true; break; }
-          status.textContent = `正在重新搜索 ${index + 1}/${targets.length}：${entry.name}`;
-          try {
-            await archive.hydrateEntry(entry);
-            if (!entry.recipe) { skipped.push({ entry, message: '旧主题缺少搜索条件，请打开主题后单独更新' }); continue; }
-            const computed = await computeUpdate(entry, entry.recipe, entry.view, library);
-            const changes = ArchiveStore.entryChanges(computed.previous, computed.updated, computed.matches);
-            if (changes.added.length || changes.removed.length) changed.push({ entry, ...computed, changes });
-            else unchanged.push(entry);
-          } catch (failure) {
-            if (stopped || failure.name === 'AbortError') break;
-            failed.push({ entry, message: failure.message });
+        const completed = new Set();
+        const active = () => {
+          if (stopped) return false;
+          if (!currentNavigation(navigation) || !hooks.canSearch()) {
+            error.textContent = '素材库、当前页面或搜索服务状态已切换，已停止';
+            stopped = true;
+            controller.abort();
           }
+          return !stopped;
+        };
+        const consume = async (entry, calculate) => {
+          if (!active()) return;
+          status.textContent = `正在计算 ${completed.size + 1}/${targets.length}：${entry.name}`;
+          try {
+            const stats = await calculate();
+            if (!active()) return;
+            if (stats.addedCount || stats.removedCount) changed.push({ entry, stats });
+            else unchanged.push(entry);
+          } catch (failure) { failed.push({ entry, message: failure.message }); }
+          completed.add(entry.id);
+        };
+        try {
+          status.textContent = '正在读取索引和素材清单…';
+          const batch = await Search.prepareBatch();
+          if (!active()) { review(); return; }
+          writer = archive.createBatch(batch.pathMap);
+          await writer.initialize();
+          const recipes = [];
+          for (const entry of targets) {
+            if (!active()) break;
+            try {
+              const recipe = await writer.loadRecipe(entry);
+              if (!recipe) {
+                skipped.push({ entry, message: '旧主题缺少搜索条件，请打开主题后单独更新' });
+                completed.add(entry.id);
+              } else recipes.push({ entry, recipe });
+            } catch (failure) {
+              failed.push({ entry, message: failure.message });
+              completed.add(entry.id);
+            }
+          }
+          if (active()) {
+            status.textContent = `正在批量搜索 ${recipes.length} 个主题…`;
+            await Search.replayBatch(recipes, batch, controller.signal, { writer,
+              consume: (entry, recipe, matches) => consume(entry, () => writer.review(entry, null, matches)),
+              consumeCompact: (entry, recipe, scopeIndex) =>
+                consume(entry, () => writer.reviewCompact(entry, null, entry.id, scopeIndex)) });
+          }
+          for (const { entry, recipe } of recipes) {
+            if (!active()) break;
+            if (completed.has(entry.id)) continue;
+            status.textContent = `正在重新搜索 ${completed.size + 1}/${targets.length}：${entry.name}`;
+            try {
+              const result = await Search.replay(recipe, { batch, archiveRequest: writer.request });
+              await consume(entry, () => result.archiveResponse ? writer.reviewFile(entry, null)
+                : writer.review(entry, null, result.matches));
+            } catch (failure) {
+              if (stopped || failure.name === 'AbortError') break;
+              completed.add(entry.id);
+              failed.push({ entry, message: failure.message });
+            }
+          }
+        } catch (failure) {
+          if (!stopped && failure.name !== 'AbortError') error.textContent = failure.message;
         }
         review();
       };
       cancel.addEventListener('click', () => {
         if (stage === 'running') {
-          stopped = true; Search.cancel(); cancel.disabled = true; status.textContent = '正在停止…';
+          stopped = true; controller.abort(); Search.cancel(); cancel.disabled = true; status.textContent = '正在停止…';
         } else if (stage === 'confirm' || stage === 'review') dialog.close();
       });
       primary.onclick = () => { run(); };
@@ -491,9 +557,10 @@ const WarehouseUpdates = (() => {
         if (stage === 'running' || stage === 'confirm' || stage === 'review') cancel.click();
         else if (stage === 'done') dialog.close();
       });
-      dialog.addEventListener('close', () => {
+      dialog.addEventListener('close', async () => {
         dialog.remove();
         if (stage !== 'done') { updating = false; syncSceneActions(); }
+        await writer?.close().catch((failure) => hooks.toast(failure.message, true, 6500));
         done({ succeeded: succeeded.length, unchanged: unchanged.length, failed: failed.length, skipped: skipped.length });
       }, { once: true });
       dialog.showModal(); primary.focus();

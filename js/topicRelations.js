@@ -1,7 +1,18 @@
 /* 跨主题归属及完整快照比较；只读仓库，不调用搜索或模型。 */
 const TopicRelations = (() => {
   const $ = (id) => document.getElementById(id);
-  const pathKey = (match) => ArchiveStore.sceneKey({ ...match, eagleItemId: undefined });
+  const normalizePath = (value) => String(value || '').replace(/\//g, '\\').toLowerCase();
+  const exactKeyOf = (match) => `${match.eagleItemId || normalizePath(match.video_path)}\0${match.original_start_frame ?? match.start_frame}\0${match.original_end_frame ?? match.end_frame}`;
+  const pathKeyOf = (match) => `${normalizePath(match.video_path)}\0${match.original_start_frame ?? match.start_frame}\0${match.original_end_frame ?? match.end_frame}`;
+  const addCompact = (map, key, value) => {
+    const existing = map.get(key);
+    if (existing === undefined) { map.set(key, value); return; }
+    if (typeof existing === 'number') {
+      if (existing !== value) map.set(key, [existing, value]);
+      return;
+    }
+    if (!existing.includes(value)) existing.push(value);
+  };
   let hooks;
   let cache = null;
   let pendingSnapshot = null;
@@ -17,28 +28,48 @@ const TopicRelations = (() => {
   let request = null;
   let previewGeneration = 0;
 
-  function* membershipSteps(entries) {
-    const exact = new Map(); const paths = new Map();
-    let count = 0;
-    for (const entry of entries) {
-      const topic = { id: entry.id, name: entry.name };
-      for (const match of entry.matches) {
-        const key = ArchiveStore.sceneKey(match);
-        if (!exact.has(key)) exact.set(key, new Map());
-        exact.get(key).set(entry.id, topic);
-        const alias = pathKey(match);
-        if (!paths.has(alias)) paths.set(alias, []);
-        paths.get(alias).push({ id: match.eagleItemId, topic });
+  function createMembershipIndex() {
+    const topics = [];
+    const exact = new Map();
+    const paths = new Map();
+    const addEntry = function* (entry, matches) {
+      const topicIdx = topics.length;
+      topics.push({ id: entry.id, name: entry.name });
+      let count = 0;
+      for (const match of matches || []) {
+        addCompact(exact, exactKeyOf(match), topicIdx);
+        addCompact(paths, pathKeyOf(match), match.eagleItemId ? (topicIdx + 1) : -(topicIdx + 1));
         if (++count % 256 === 0) yield;
       }
-    }
-    return (match) => {
-      const found = new Map(exact.get(ArchiveStore.sceneKey(match)));
-      for (const record of paths.get(pathKey(match)) || []) {
-        if (!match.eagleItemId || !record.id) found.set(record.topic.id, record.topic);
-      }
-      return [...found.values()];
     };
+    const buildFinder = () => (match) => {
+      const hitExact = exact.get(exactKeyOf(match));
+      const hitPaths = paths.get(pathKeyOf(match));
+      if (hitExact === undefined && hitPaths === undefined) return [];
+      const seen = new Set();
+      const found = [];
+      const pushTopic = (topicIdx) => {
+        if (seen.has(topicIdx)) return;
+        seen.add(topicIdx);
+        found.push(topics[topicIdx]);
+      };
+      if (typeof hitExact === 'number') pushTopic(hitExact);
+      else if (hitExact) for (const idx of hitExact) pushTopic(idx);
+      const acceptAlias = (code) => {
+        if (code < 0) pushTopic(-code - 1);
+        else if (!match.eagleItemId) pushTopic(code - 1);
+      };
+      if (typeof hitPaths === 'number') acceptAlias(hitPaths);
+      else if (hitPaths) for (const code of hitPaths) acceptAlias(code);
+      return found;
+    };
+    return { addEntry, buildFinder };
+  }
+
+  function* membershipSteps(entries) {
+    const index = createMembershipIndex();
+    for (const entry of entries) yield* index.addEntry(entry, entry.matches);
+    return index.buildFinder();
   }
 
   function buildMembership(entries) {
@@ -48,8 +79,7 @@ const TopicRelations = (() => {
     return step.value;
   }
 
-  async function buildMembershipAsync(entries, isCurrent) {
-    const steps = membershipSteps(entries);
+  async function runGeneratorAsync(steps, isCurrent) {
     let started = Date.now();
     while (true) {
       if (!isCurrent()) throw Object.assign(new Error('主题归属读取已被新的刷新取代'), { name: 'AbortError' });
@@ -62,6 +92,10 @@ const TopicRelations = (() => {
     }
   }
 
+  function buildMembershipAsync(entries, isCurrent) {
+    return runGeneratorAsync(membershipSteps(entries), isCurrent);
+  }
+
   function compare(left, right) {
     const inLeft = ArchiveStore.sceneLookup(left.matches);
     const inRight = ArchiveStore.sceneLookup(right.matches);
@@ -72,6 +106,54 @@ const TopicRelations = (() => {
     };
   }
 
+  function buildFinderFromCompact(compact) {
+    const topics = compact.topics || [];
+    const byId = new Map();
+    for (let i = 0; i < (compact.byId?.length || 0); i += 2) byId.set(compact.byId[i], compact.byId[i + 1]);
+    const pathToIds = new Map();
+    for (let i = 0; i < (compact.pathToIds?.length || 0); i += 2) pathToIds.set(compact.pathToIds[i], compact.pathToIds[i + 1]);
+    const legacyByPath = new Map();
+    for (let i = 0; i < (compact.legacyByPath?.length || 0); i += 2) legacyByPath.set(compact.legacyByPath[i], compact.legacyByPath[i + 1]);
+    let cryptoModule = null;
+    const hashPath = (normPath) => {
+      if (!cryptoModule) cryptoModule = require('crypto');
+      return cryptoModule.createHash('sha256').update(normPath).digest('base64').slice(0, 22);
+    };
+    return (match) => {
+      if (!match) return [];
+      const start = match.original_start_frame ?? match.start_frame;
+      const end = match.original_end_frame ?? match.end_frame;
+      const seen = new Set();
+      const found = [];
+      const pushTopic = (topicIdx) => {
+        if (seen.has(topicIdx)) return;
+        seen.add(topicIdx);
+        const topic = topics[topicIdx];
+        if (topic) found.push(topic);
+      };
+      const collect = (list) => {
+        if (!list) return;
+        for (let i = 0; i < list.length; i += 3) {
+          if (list[i] !== start || list[i + 1] !== end) continue;
+          const ref = list[i + 2];
+          if (typeof ref === 'number') pushTopic(ref);
+          else for (const idx of ref) pushTopic(idx);
+        }
+      };
+      if (match.eagleItemId) {
+        collect(byId.get(match.eagleItemId));
+        if (legacyByPath.size) collect(legacyByPath.get(hashPath(normalizePath(match.video_path))));
+      } else {
+        const hashed = hashPath(normalizePath(match.video_path));
+        const ids = pathToIds.get(hashed);
+        if (typeof ids === 'string') collect(byId.get(ids));
+        else if (ids) for (const id of ids) collect(byId.get(id));
+        if (legacyByPath.size) collect(legacyByPath.get(hashed));
+      }
+      return found;
+    };
+  }
+
   async function readSnapshot() {
     const library = eagle.library.path;
     const archive = ArchiveStore.open(Config.pluginPath(), library);
@@ -79,24 +161,41 @@ const TopicRelations = (() => {
     const signature = JSON.stringify(snapshot.entries.map((entry) => [entry.id, entry.name, entry.revision, entry.updatedAt]));
     if (cache?.library === library && cache.signature === signature) return cache;
     if (pendingSnapshot?.library === library && pendingSnapshot.signature === signature) return pendingSnapshot.promise;
+    if (!snapshot.entries.length) {
+      return { library, signature, entries: snapshot.entries, find: () => [], warnings: snapshot.warnings };
+    }
     // 同库主题变化时沿用旧归属直到新快照就绪，避免归属筛选列表清空、丢失选择与浏览位置；切库由调用方清空。
-    const pending = { library, signature };
+    pendingSnapshot?.abort?.();
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const pending = { library, signature, abort: () => controller?.abort() };
     pendingSnapshot = pending;
     const isCurrent = () => pendingSnapshot === pending && library === eagle.library.path;
     pending.promise = (async () => {
       // Let the result list paint before background membership work starts.
       await new Promise((resolve) => setTimeout(resolve, 0));
-      const entries = [];
-      for (const entry of snapshot.entries) {
+      if (!isCurrent()) throw Object.assign(new Error('素材库或主题快照已切换，请重新打开'), { name: 'AbortError' });
+      let find;
+      if (typeof archive.membershipIndexAsync === 'function' && typeof require === 'function') {
+        const compact = await archive.membershipIndexAsync({ signal: controller?.signal });
         if (!isCurrent()) throw Object.assign(new Error('素材库或主题快照已切换，请重新打开'), { name: 'AbortError' });
-        await archive.hydrateEntry(entry, ['matches']);
-        entries.push(entry);
+        if (compact.signature !== signature) throw new Error('主题在读取期间发生变化，请刷新后重试');
+        find = buildFinderFromCompact(compact);
+      } else {
+        // Fallback for non-worker/test stores: hydrate into a throwaway target per topic
+        // so full matches arrays are never pinned permanently in renderer memory.
+        const index = createMembershipIndex();
+        for (const entry of snapshot.entries) {
+          if (!isCurrent()) throw Object.assign(new Error('素材库或主题快照已切换，请重新打开'), { name: 'AbortError' });
+          const loaded = await archive.hydrateEntry(entry, ['matches'], {});
+          const matches = loaded?.matches || (Object.getOwnPropertyDescriptor(entry, 'matches')?.get ? [] : entry.matches) || [];
+          await runGeneratorAsync(index.addEntry(entry, matches), isCurrent);
+        }
+        find = index.buildFinder();
       }
-      const find = await buildMembershipAsync(entries, isCurrent);
       const latest = archive.list();
       const latestSignature = JSON.stringify(latest.entries.map((entry) => [entry.id, entry.name, entry.revision, entry.updatedAt]));
       if (signature !== latestSignature) throw new Error('主题在读取期间发生变化，请刷新后重试');
-      return { library, signature, entries, find, warnings: latest.warnings };
+      return { library, signature, entries: snapshot.entries, find, warnings: latest.warnings };
     })();
     try { return await pending.promise; }
     finally { if (pendingSnapshot === pending) pendingSnapshot = null; }
@@ -231,7 +330,7 @@ const TopicRelations = (() => {
       video.pause();
       $('relations-preview-status').textContent = '无法直接播放原视频，请在 Eagle 中打开素材';
     };
-    video.src = item?.fileURL || `file:///${String(path).replace(/\\/g, '/')}`;
+    video.src = item?.fileURL || Bridge.fileUrlForPath(path);
     video.load();
   }
 
@@ -282,7 +381,10 @@ const TopicRelations = (() => {
       openLeft.addEventListener('click', () => openEntry(left.value, session));
       openRight.addEventListener('click', () => openEntry(right.value, session));
       $('relations-controls').append(node('label', '', 'A'), left, node('label', '', 'B'), right, openLeft, openRight);
-      const update = () => {
+      const archive = ArchiveStore.open(Config.pluginPath(), snapshot.library);
+      let compareSeq = 0;
+      const update = async () => {
+        const seq = ++compareSeq;
         if (!isCurrent(session)) return;
         request = { ids: [left.value, right.value] };
         stopPreview();
@@ -290,7 +392,18 @@ const TopicRelations = (() => {
           comparison = null; $('relations-tabs').replaceChildren(); $('relations-list').replaceChildren();
           $('relations-status').textContent = '请选择两个不同的主题。'; return;
         }
-        const a = entries.find((entry) => entry.id === left.value); const b = entries.find((entry) => entry.id === right.value);
+        const rawA = entries.find((entry) => entry.id === left.value);
+        const rawB = entries.find((entry) => entry.id === right.value);
+        $('relations-status').textContent = '正在读取所选主题的片段…';
+        let a;
+        let b;
+        try {
+          [a, b] = await Promise.all([
+            archive.hydrateEntry(rawA, ['matches'], { ...rawA }),
+            archive.hydrateEntry(rawB, ['matches'], { ...rawB }),
+          ]);
+        } catch (error) { if (seq === compareSeq) report(error, session); return; }
+        if (seq !== compareSeq || !isCurrent(session)) return;
         comparison = { left: a, right: b, diff: compare(a, b), warnings: snapshot.warnings };
         $('relations-tabs').replaceChildren();
         for (const [key, title] of [['common', '共有'], ['left', 'A 独有'], ['right', 'B 独有']]) {
@@ -300,8 +413,8 @@ const TopicRelations = (() => {
         }
         renderComparison(session);
       };
-      left.addEventListener('change', update); right.addEventListener('change', update);
-      mode = 'common'; update();
+      left.addEventListener('change', () => { void update(); }); right.addEventListener('change', () => { void update(); });
+      mode = 'common'; await update();
     } catch (error) { report(error, session); }
   }
 

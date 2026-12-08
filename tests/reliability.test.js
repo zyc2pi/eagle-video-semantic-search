@@ -70,24 +70,41 @@ async function main() {
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 
   let spawns = 0;
+  let spawnArgs = [];
   let failSpawn = true;
+  let exitCodeOverride = null;
   let healthy = false;
   let pipeClosures = 0;
+  let attachCalls = [];
+  let detachCalls = [];
+  let attachResponse = { ok: true, status: 200, data: { success: true, managed: true, attached: true } };
+  let detachResponse = { ok: true, status: 200, data: { success: true, managed: false } };
   const timers = new Map();
   const states = [];
   const service = load('Service', {
     require: (name) => name === 'fs' ? { existsSync: () => true, openSync: () => { throw new Error('mock'); } }
-      : name === 'child_process' ? { spawn: () => {
+      : name === 'child_process' ? { spawn: (_exe, args) => {
         spawns += 1;
+        spawnArgs.push(args);
         const child = new EventEmitter();
         child.stdin = new EventEmitter();
         child.stdin.end = () => { pipeClosures++; child.emit('exit', 0); };
         child.unref = () => {};
         if (failSpawn) queueMicrotask(() => child.emit('error', new Error('ENOENT')));
+        else if (exitCodeOverride !== null) {
+          const code = exitCodeOverride;
+          exitCodeOverride = null;
+          queueMicrotask(() => child.emit('exit', code));
+        }
         return child;
       } } : require(name),
     Config: { get: () => ({ projectRoot: 'D:/mock', port: 5006 }), pluginPath: () => 'D:/mock' },
-    Api: { health: async () => healthy }, process: { env: {} }, console,
+    Api: {
+      health: async () => healthy,
+      lifecycleAttach: async (payload) => { attachCalls.push(payload); return attachResponse; },
+      lifecycleDetach: async (payload, opts) => { detachCalls.push({ payload, opts }); return detachResponse; },
+    },
+    process: { env: {}, pid: 4321, ppid: 1000, platform: 'win32' }, console,
     setTimeout(fn, ms) { timers.set(ms, fn); return ms; },
     clearTimeout(ms) { timers.delete(ms); },
   });
@@ -96,6 +113,7 @@ async function main() {
   assert.strictEqual(first, second, '并发启动共用 Promise');
   assert.strictEqual(await first, false);
   assert.strictEqual(spawns, 1);
+  assert(spawnArgs[0].includes('--plugin-grace-seconds') && spawnArgs[0].includes('30'), '启动参数应传入 30 秒关窗宽限');
   assert.strictEqual(states.filter((s) => s === 'offline').length, 2);
 
   failSpawn = false;
@@ -111,8 +129,50 @@ async function main() {
   healthy = true;
   timers.get(2000)();
   assert.strictEqual(await reopened, true);
-  await service.suspend({ immediate: true });
+  assert.strictEqual(attachCalls.length, 1, '连接成功后应附着当前窗口 PID');
+  assert.strictEqual(attachCalls[0].plugin_pid, 4321);
+  assert.strictEqual(attachCalls[0].grace_seconds, 30);
+
+  // 窗口卸载（点 X）：发 keepalive detach 并关闭管道，不阻塞、不重复发送
+  detachCalls = [];
+  await service.suspend({ unloading: true });
+  await service.suspend({ unloading: true });
+  assert.strictEqual(detachCalls.length, 1, '重复卸载通知应幂等');
+  assert.strictEqual(detachCalls[0].payload.grace_seconds, 30);
+  assert.strictEqual(detachCalls[0].opts.keepalive, true);
   assert.strictEqual(pipeClosures, 1);
+
+  // 宽限期内重开秒连（复用原服务并 attach）
+  attachCalls = [];
+  assert.strictEqual(await service.resume(), true);
+  assert.strictEqual(spawns, 2, '宽限期内重开应直接复用运行中的服务');
+  assert.strictEqual(attachCalls.length, 1);
+
+  // 宽限期刚过期撞上 stopping(409)：等待旧服务下线并重新拉起
+  attachResponse = { ok: false, status: 409, data: { success: false, managed: true, stopping: true } };
+  await service.suspend({ immediate: true });
+  const restartAfterStop = service.resume();
+  await new Promise(setImmediate);
+  healthy = false;
+  timers.get(300)?.();
+  await new Promise(setImmediate);
+  attachResponse = { ok: true, status: 200, data: { success: true, managed: true, attached: true } };
+  healthy = true;
+  timers.get(2000)?.();
+  assert.strictEqual(await restartAfterStop, true);
+  assert.strictEqual(spawns, 3, '旧服务正在关闭时应等待退出并拉起新实例');
+
+  // 冷启动并发（单实例锁返回 42）：等待已有实例预热就绪并接管
+  await service.suspend({ immediate: true });
+  healthy = false;
+  exitCodeOverride = 42;
+  const raceStart = service.resume();
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  healthy = true;
+  timers.get(1000)?.();
+  assert.strictEqual(await raceStart, true, '退出码 42 时应继续等待既有冷启动实例就绪');
+  await service.suspend({ immediate: true });
 
   let scheduled = null;
   let failing = true;

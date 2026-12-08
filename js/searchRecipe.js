@@ -96,35 +96,50 @@ const SearchRecipe = (() => {
     return Number(time.mode) === 6 ? '近半年' : `近 ${Number(time.mode) / 12} 年`;
   }
 
-  async function resolveScope(scope, time) {
+  async function resolveScope(scope, time, batch) {
     if (scope.mode === 'all' && !scope.excludeFolderIds?.length && (time === undefined || time?.mode === 'all')) {
       return { paths: null, scopePaths: null, missingDates: 0, range: null };
     }
     let paths = null;
+    const folderPaths = async (ids, message) => {
+      const resolve = async (folderIds) => {
+        const folders = await eagle.folder.getByIds(folderIds);
+        if (folderIds.some((id) => !(folders || []).some((folder) => folder.id === id))) return null;
+        if (batch && batch.videos.every((item) => Array.isArray(item.folders))) {
+          const descendants = new Set(Bridge.collectFolderIdsRecursive(folders));
+          return new Set(batch.videos.filter((item) => item.folders.some((id) => descendants.has(id)))
+            .map((item) => normalize(item.filePath)));
+        }
+        return Bridge.pathSetFromFolderIds(folderIds, folders);
+      };
+      if (!batch) {
+        const result = await resolve(ids);
+        if (!result) throw new Error(message);
+        return result;
+      }
+      const results = await Promise.all(ids.map((id) => {
+        if (!batch.folderPaths.has(id)) batch.folderPaths.set(id, resolve([id]));
+        return batch.folderPaths.get(id);
+      }));
+      if (results.includes(null)) throw new Error(message);
+      return new Set(results.flatMap((result) => [...result]));
+    };
     if (scope.mode === 'folders' || scope.mode === 'exclude') {
       const ids = scope.folderIds || [];
       if (!ids.length) throw new Error('请选择搜索文件夹');
-      const folders = await eagle.folder.getByIds(ids);
-      if (ids.some((id) => !(folders || []).some((folder) => folder.id === id))) {
-        throw new Error('保存的搜索文件夹已不存在，请编辑条件重新选择');
-      }
-      paths = await Bridge.pathSetFromFolderIds(ids);
+      paths = await folderPaths(ids, '保存的搜索文件夹已不存在，请编辑条件重新选择');
     }
-    const items = await Bridge.collectLibraryVideos();
+    const items = batch?.videos ?? await Bridge.collectLibraryVideos();
     if (scope.mode === 'exclude') {
       paths = new Set(items.map((item) => normalize(item.filePath)).filter((path) => !paths.has(path)));
     }
     if (scope.excludeFolderIds?.length) {
       const ids = scope.excludeFolderIds;
-      const folders = await eagle.folder.getByIds(ids);
-      if (ids.some((id) => !(folders || []).some((folder) => folder.id === id))) {
-        throw new Error('排除的文件夹已不存在，请重新选择搜索范围');
-      }
-      const excluded = await Bridge.pathSetFromFolderIds(ids);
+      const excluded = await folderPaths(ids, '排除的文件夹已不存在，请重新选择搜索范围');
       paths = new Set(items.map((item) => normalize(item.filePath))
         .filter((path) => (paths == null || paths.has(path)) && !excluded.has(path)));
     }
-    const result = filterItems(items, time, paths);
+    const result = filterItems(items, time, paths, batch?.now);
     if (result.missingDates) {
       // 时间全部不可用时拒绝刷新，避免因旧版 API 缺字段而清空仓库。
       const candidates = items.filter((item) => !paths || paths.has(normalize(item.filePath)));
@@ -152,20 +167,21 @@ const SearchRecipe = (() => {
     return { scope, followed, followKey: followed && followed.map((f) => f.id).join('|') };
   }
 
-  async function currentContext() {
+  async function currentContext(wholeLibrary = false) {
     const config = { ...Config.get() };
     const library = eagle.library.path;
-    const { scope, followed, followKey } = await scopeFromConfig(config);
+    const { scope, followed, followKey } = wholeLibrary ? { scope:{mode:'all'}, followed:null, followKey:null } : await scopeFromConfig(config);
     const time = readTime();
     const resolved = await resolveScope(scope, time);
     if (library !== eagle.library.path) throw new Error('素材库已切换，请重新搜索');
-    return { ...resolved, scope, time, library, config: options(config), followed, followKey };
+    return { ...resolved, scope, time, library, config: options(config), followed, followKey, wholeLibraryOnce:wholeLibrary };
   }
 
   function capture(kind, query, payload, context, threshold) {
     const config = options(context?.config || Config.get());
     if (threshold != null) config.threshold = threshold;
     return clone({ kind, query, payload, config,
+      ...(context?.wholeLibraryOnce ? {wholeLibraryOnce:true} : {}),
       scope: context?.scope || { mode: 'all' },
       time: context?.time || { mode: 'all' },
       library: context?.library || eagle.library.path,
@@ -194,10 +210,16 @@ const SearchRecipe = (() => {
     return saved;
   }
 
-  async function resolve(recipe) {
+  async function resolve(recipe, batch) {
     if (normalize(recipe.library) !== normalize(eagle.library.path)) throw new Error('请切换到主题所属的 Eagle 素材库');
     if (recipe.sourceMissing) throw new Error('查询来源素材已失效，请重新选择来源后保存');
-    const resolved = await resolveScope(recipe.scope, recipe.time);
+    let scope;
+    if (batch) {
+      const key = JSON.stringify([recipe.scope, recipe.time]);
+      if (!batch.scopes.has(key)) batch.scopes.set(key, resolveScope(recipe.scope, recipe.time, batch));
+      scope = batch.scopes.get(key);
+    } else scope = resolveScope(recipe.scope, recipe.time);
+    const resolved = await scope;
     const payload = clone(recipe.payload || {});
     // 固定截图已保存；源素材仅用于更新排除自身的路径，不是重放的必需文件。
     if (recipe.sourceVideoItemId) {

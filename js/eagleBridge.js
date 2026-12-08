@@ -7,12 +7,19 @@ const Bridge = (() => {
   // 可作为以图搜视频查询源的图片格式
   const IMAGE_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif', 'tif', 'tiff']);
 
+  const VIDEO_CACHE_TTL_MS = 180000;
   let pathMap = new Map(); // normalize(filePath) -> item
+  let idMap = new Map(); // item.id -> item
+  let pathMapLibrary = null;
+  let pathMapSource = null;
+  let cacheVersion = 0;
   let identity = null;
   let identityKey = '';
   let identityRequest = null;
   let videoCache = null;
   let videoRequest = null;
+  let folderTreeCache = null;
+  let folderTreeRequest = null;
 
   async function resolveLibraryIdentity() {
     const libraryPath = eagle.library.path;
@@ -33,7 +40,10 @@ const Bridge = (() => {
     try { return await promise; } finally { if (identityRequest?.promise === promise) identityRequest = null; }
   }
 
-  function invalidateCache() { videoCache = null; videoRequest = null; pathMap = new Map(); }
+  function invalidateCache() {
+    videoCache = null; videoRequest = null; folderTreeCache = null; folderTreeRequest = null;
+    pathMap = new Map(); idMap = new Map(); pathMapLibrary = null; pathMapSource = null; cacheVersion += 1;
+  }
 
   function isVideoItem(item) {
     const ext = String(item.ext || '').toLowerCase().replace(/^\./, '');
@@ -58,8 +68,15 @@ const Bridge = (() => {
     return String(p || '').replace(/\//g, '\\').toLowerCase();
   }
 
+  function fileUrlForPath(filePath) {
+    const normalized = String(filePath).replace(/\\/g, '/');
+    const encoded = normalized.split('/').map((part, index) => index === 0 && /^[a-z]:$/i.test(part)
+      ? part : encodeURIComponent(part)).join('/');
+    return normalized.startsWith('//') ? `file:${encoded}` : `file://localhost/${encoded.replace(/^\/+/, '')}`;
+  }
+
   /* 把一个或多个索引的覆盖清单映射回当前 Eagle 素材库。 */
-  function summarizeIndexCoverage(videos, coverages) {
+  function summarizeIndexCoverage(videos, coverages, { fileExists = null } = {}) {
     const indexed = new Set();
     const skipped = new Set();
     const failed = new Set();
@@ -86,26 +103,40 @@ const Bridge = (() => {
     let skippedCount = 0;
     let failedCount = 0;
     let missingCount = 0;
+    let offlineCount = 0;
     (videos || []).forEach((video) => {
       const path = normalizePath(video.filePath);
       if (indexed.has(path)) indexedCount += 1;
       else if (skipped.has(path)) skippedCount += 1;
       else if (failed.has(path)) failedCount += 1;
-      else if (!processed.has(path)) missingCount += 1;
+      else if (!processed.has(path)) {
+        if (fileExists && !fileExists(video.filePath)) offlineCount += 1;
+        else missingCount += 1;
+      }
     });
     return {
       indexed: indexedCount,
       skipped: skippedCount,
       failed: failedCount,
       missing: missingCount,
+      offline: offlineCount,
       stale: staleCount,
     };
   }
 
-  /* 常驻工具栏只提醒真正尚未处理的新视频；跳过/失败只在本轮结束时提示一次。 */
+  function libraryVideoFileExists(path) {
+    try { return !!path && require('fs').existsSync(path); }
+    catch { return true; }
+  }
+
+  /* 跳过和失败只在本轮结束后提示。 */
   function indexHintText(coverage) {
     const missing = Number(coverage && coverage.missing) || 0;
-    return missing > 0 ? `${missing} 个新视频未索引` : '';
+    const offline = Number(coverage && coverage.offline) || 0;
+    if (missing > 0) {
+      return `${missing} 个新视频未索引${offline > 0 ? `（另有 ${offline} 个源文件缺失）` : ''}`;
+    }
+    return offline > 0 ? `${offline} 个素材源文件缺失` : '';
   }
 
   function indexOutcomeDelta(coverage, previous, sameLibrary) {
@@ -136,7 +167,7 @@ const Bridge = (() => {
 
   async function collectLibraryVideos(force = false) {
     const library = normalizePath(eagle.library.path);
-    if (!force && videoCache?.library === library && Date.now() - videoCache.time < 10000) return videoCache.items;
+    if (!force && videoCache?.library === library && Date.now() - videoCache.time < VIDEO_CACHE_TTL_MS) return videoCache.items;
     if (!force && videoRequest?.library === library) return videoRequest.promise;
     const promise = (async () => {
       const items = (await eagle.item.getAll()).filter((item) => !item.isDeleted && isVideoItem(item));
@@ -146,6 +177,30 @@ const Bridge = (() => {
     })();
     videoRequest = { library, promise };
     try { return await promise; } finally { if (videoRequest?.promise === promise) videoRequest = null; }
+  }
+
+  async function collectBatchVideos() {
+    if (typeof eagle.item.getIdsWithModifiedAt !== 'function') return collectLibraryVideos(true);
+    const library = normalizePath(eagle.library.path);
+    const inventory = await eagle.item.getIdsWithModifiedAt();
+    if (!Array.isArray(inventory)) throw new Error('Eagle 未返回完整素材清单');
+    const videos = [];
+    const fields = ['id', 'ext', 'filePath', 'isDeleted', 'folders', 'importedAt'];
+    for (let start = 0; start < inventory.length; start += 2048) {
+      if (normalizePath(eagle.library.path) !== library) throw new Error('素材库已切换，请重新更新');
+      const ids = inventory.slice(start, start + 2048).map((item) => item.id);
+      const items = await eagle.item.get({ ids, fields });
+      if (items.length !== ids.length || items.some((item) => !item?.id || typeof item.ext !== 'string')) {
+        return collectLibraryVideos(true);
+      }
+      for (const item of items) {
+        if (item.isDeleted || !isVideoItem(item)) continue;
+        if (!item.id || !item.filePath || !Array.isArray(item.folders)) return collectLibraryVideos(true);
+        videos.push(item);
+      }
+    }
+    if (normalizePath(eagle.library.path) !== library) throw new Error('素材库已切换，请重新更新');
+    return videos;
   }
 
   /* 递归收集文件夹及其所有子文件夹的 id */
@@ -249,9 +304,9 @@ const Bridge = (() => {
   }
 
   /* 按文件夹 id 列表（递归展开全部子文件夹）取视频路径集合 */
-  async function pathSetFromFolderIds(folderIds) {
+  async function pathSetFromFolderIds(folderIds, snapshot = null) {
     if (!folderIds || folderIds.length === 0) return new Set();
-    const folders = await eagle.folder.getByIds(folderIds);
+    const folders = snapshot ?? await eagle.folder.getByIds(folderIds);
     const ids = collectFolderIdsRecursive(folders || []);
     if (ids.length === 0) return new Set();
     const items = await collectItemsFromFolderIds(ids);
@@ -264,11 +319,33 @@ const Bridge = (() => {
     return items.filter(isVideoItem);
   }
 
-  /* 搜索前刷新一次映射，供结果 video_path 反查 Eagle item */
+  /* 搜索前刷新一次映射，供结果 video_path / id 反查 Eagle item */
   async function refreshPathMap(force = false, snapshot = null) {
+    const library = normalizePath(eagle.library.path);
+    if (!force && !snapshot && pathMapLibrary === library && videoCache?.library === library
+        && pathMapSource === videoCache.items && Date.now() - videoCache.time < VIDEO_CACHE_TTL_MS) {
+      return pathMap;
+    }
     const videos = snapshot || await collectLibraryVideos(force);
+    if (pathMapLibrary === library && pathMapSource === videos) return pathMap;
     pathMap = new Map(videos.map((it) => [normalizePath(it.filePath), it]));
+    idMap = new Map(videos.map((it) => [it.id, it]));
+    pathMapLibrary = library;
+    pathMapSource = videos;
+    cacheVersion += 1;
     return pathMap;
+  }
+
+  function cachedPathMap() {
+    return pathMapLibrary === normalizePath(eagle.library.path) && pathMapSource !== null ? pathMap : null;
+  }
+
+  function cachedIdMap() {
+    return pathMapLibrary === normalizePath(eagle.library.path) && pathMapSource !== null ? idMap : null;
+  }
+
+  function getCacheVersion() {
+    return cacheVersion;
   }
 
   function itemForPath(videoPath) {
@@ -281,32 +358,62 @@ const Bridge = (() => {
     const missing = new Set();
     (matches || []).forEach((match) => {
       const item = itemForPath(match.video_path);
-      if (item?.id) ids.add(item.id);
+      if (item?.id && (!match.eagleItemId || match.eagleItemId === item.id)) ids.add(item.id);
       else missing.add(normalizePath(match.video_path));
     });
     return { ids: [...ids], missing: missing.size };
+  }
+
+  async function getCachedFolderTree(force = false) {
+    const library = normalizePath(eagle.library.path);
+    if (!force && folderTreeCache?.library === library && Date.now() - folderTreeCache.time < 10000) return folderTreeCache.roots;
+    if (!force && folderTreeRequest?.library === library) return folderTreeRequest.promise;
+    const promise = (async () => {
+      const roots = await getFolderTree();
+      if (normalizePath(eagle.library.path) === library && folderTreeRequest?.promise === promise) {
+        folderTreeCache = { library, time: Date.now(), roots };
+      }
+      return roots;
+    })();
+    folderTreeRequest = { library, promise };
+    try { return await promise; } finally { if (folderTreeRequest?.promise === promise) folderTreeRequest = null; }
+  }
+
+  /* 预览区展示用：读取素材所属的各最小子文件夹（含名称与完整路径），缺失或未分类返回空数组。 */
+  async function itemFolders(itemOrId, force = false) {
+    const item = typeof itemOrId === 'string'
+      ? await eagle.item.getById(itemOrId)
+      : itemOrId;
+    if (!item || item.isDeleted) return [];
+    const memberships = new Set(item.folders || []);
+    if (!memberships.size) return [];
+    const roots = await getCachedFolderTree(force);
+    const folders = [];
+    const visited = new Set();
+    const walk = (folder, ancestors, names) => {
+      if (!folder || visited.has(folder.id)) return;
+      visited.add(folder.id);
+      const name = folder.name || '(未命名)';
+      const path = [...names, name];
+      if (memberships.has(folder.id)) folders.push({ id: folder.id, name, path: path.join(' / '), ancestors });
+      (folder.children || []).forEach((child) => walk(child, [...ancestors, folder.id], path));
+    };
+    roots.forEach((folder) => walk(folder, [], []));
+    if ([...memberships].some((id) => !visited.has(id))) {
+      if (!force) return itemFolders(item, true);
+      throw new Error('素材所属文件夹已失效，请刷新素材后重试');
+    }
+    return folders.filter((folder) => !folders.some((other) => other.ancestors.includes(folder.id)))
+      .map(({ id, name, path }) => ({ id, name, path }));
   }
 
   // 多归属时只返回各分支中实际归属的最深层目录，不猜测文件夹顺序。
   async function smallestItemFolders(itemId) {
     const item = await eagle.item.getById(itemId);
     if (!item || item.isDeleted) throw new Error('素材已不在当前库中');
-    const memberships = new Set(item.folders || []);
-    if (!memberships.size) throw new Error('此素材未归入文件夹，无法排除所在文件夹');
-    const roots = await getFolderTree();
-    const folders = [];
-    const visited = new Set();
-    const walk = (folder, ancestors, names) => {
-      if (!folder || visited.has(folder.id)) return;
-      visited.add(folder.id);
-      const path = [...names, folder.name || '(未命名)'];
-      if (memberships.has(folder.id)) folders.push({ id: folder.id, path: path.join(' / '), ancestors });
-      (folder.children || []).forEach((child) => walk(child, [...ancestors, folder.id], path));
-    };
-    roots.forEach((folder) => walk(folder, [], []));
-    if ([...memberships].some((id) => !visited.has(id))) throw new Error('素材所属文件夹已失效，请刷新素材后重试');
-    return folders.filter((folder) => !folders.some((other) => other.ancestors.includes(folder.id)))
-      .map(({ id, path }) => ({ id, path }));
+    const folders = await itemFolders(item, true);
+    if (!folders.length) throw new Error('此素材未归入文件夹，无法排除所在文件夹');
+    return folders.map(({ id, path }) => ({ id, path }));
   }
 
   async function organizeItems(ids, kind, name, libraryPath, existingFolderId = null) {
@@ -339,6 +446,8 @@ const Bridge = (() => {
           const folder = await eagle.folder.create({ name });
           if (!folder?.id) throw new Error('创建文件夹失败');
           result.folderId = folder.id;
+          folderTreeCache = null;
+          folderTreeRequest = null;
         }
         checkLibrary();
         const value = kind === 'tag' ? name : result.folderId;
@@ -348,7 +457,7 @@ const Bridge = (() => {
           await item.save();
         }
         const cached = itemForPath(item.filePath);
-        if (cached) cached[field] = [...item[field]];
+        if (cached?.id === id) cached[field] = [...item[field]];
         result.success += 1;
         result.items.push({ id, name: item.name || id, status: 'success' });
       } catch (error) {
@@ -360,18 +469,21 @@ const Bridge = (() => {
     return result;
   }
 
-  async function locateInEagle(itemIds) {
+  async function locateInEagle(itemIds, preferredFolderId = null) {
     if (!itemIds || itemIds.length === 0) return;
     try {
-      // 单素材定位：切到素材所在文件夹后选中。
+      // 单素材定位：切到素材所在文件夹（优先指定 folderId）后选中。
       // 注意不能用 item.open()——它的"在完整列表中显示"是永远跳到"全部"视图，
       // 会覆盖文件夹上下文；而 Eagle 没有"文件夹视图内滚动到素材"的 API，
       // 只能靠选中高亮 + 延迟重选一次尽量触发列表滚动。
       if (itemIds.length === 1) {
         try {
-          const item = await eagle.item.getById(itemIds[0]);
-          const folderId = item && Array.isArray(item.folders) && item.folders.length
-            ? item.folders[0] : null;
+          let folderId = preferredFolderId || null;
+          if (!folderId) {
+            const item = await eagle.item.getById(itemIds[0]);
+            folderId = item && Array.isArray(item.folders) && item.folders.length
+              ? item.folders[0] : null;
+          }
           if (folderId) {
             // 先选中再切文件夹：视图加载时带着已有选中项，更容易触发"滚动到选中"
             if (typeof eagle.item.select === 'function') {
@@ -381,6 +493,7 @@ const Bridge = (() => {
             await new Promise((r) => setTimeout(r, 400)); // 等视图切换完成
           }
         } catch (e) {
+          if (preferredFolderId) throw e;
           console.warn('跳转素材所在文件夹失败，仅执行选中', e);
         }
       }
@@ -420,7 +533,9 @@ const Bridge = (() => {
     isImageItem,
     findOrCreateFolder,
     normalizePath,
+    fileUrlForPath,
     summarizeIndexCoverage,
+    libraryVideoFileExists,
     indexHintText,
     indexOutcomeDelta,
     sanitizeName,
@@ -428,6 +543,7 @@ const Bridge = (() => {
     resolveLibraryIdentity,
     invalidateCache,
     collectLibraryVideos,
+    collectBatchVideos,
     collectFolderVideos,
     collectSelectedVideos,
     collectFolderIdsRecursive,
@@ -435,8 +551,12 @@ const Bridge = (() => {
     getFolderTree,
     pathSetFromFolderIds,
     refreshPathMap,
+    cachedPathMap,
+    cachedIdMap,
+    cacheVersion: getCacheVersion,
     itemForPath,
     selectionTargets,
+    itemFolders,
     smallestItemFolders,
     organizeItems,
     locateInEagle,

@@ -21,7 +21,7 @@ const MediaDrag = (() => {
   function startDrag(paths) {
     if (!eagle.drag?.startDrag) throw new Error('当前 Eagle 不支持原生文件拖拽，请升级 Eagle');
     // 在原生 dragstart 中直接调用，不等待网络或异步文件读取。
-    Promise.resolve(eagle.drag.startDrag(paths)).catch((error) => hooks.toast(`拖出失败：${error.message}`, true));
+    return Promise.resolve(eagle.drag.startDrag(paths));
   }
 
   function bindOriginal(element, getMatches, beforeDrag) {
@@ -37,14 +37,18 @@ const MediaDrag = (() => {
       try {
         checkLibrary(library);
         const unique = new Map();
-        for (const match of getMatches() || []) {
+        const matches = getMatches() || [];
+        for (const match of matches) {
           const file = sourcePath(match);
           unique.set(Bridge.normalizePath(file), file);
         }
         if (!unique.size) throw new Error('没有可拖出的素材');
         for (const file of unique.values()) checkFile(file);
         beforeDrag?.();
-        startDrag([...unique.values()]);
+        const project = typeof EditProjects !== 'undefined' ? EditProjects.identity() : null;
+        startDrag([...unique.values()]).then(() => {
+          if (project && project === EditProjects.identity()) EditProjects.signals(matches, 'drag');
+        }).catch((error) => hooks.toast(`拖出失败：${error.message}`, true));
       } catch (error) { hooks.toast(error.message, true); }
     });
     element.addEventListener('click', (event) => {

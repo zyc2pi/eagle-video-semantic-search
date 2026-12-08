@@ -7,6 +7,14 @@ const ArchiveStore = (() => {
   const clone = (value) => JSON.parse(JSON.stringify(value));
   const references = new WeakMap();
   const backupCache = new Map();
+  // 未引用资源清理：旧备份被淘汰后其独占的 matches 资源从不回收，会持续累积（实测约一半为孤儿）。
+  // 每个资源目录在本进程内至多 6 小时清理一次；只删 24 小时内未被写入或复用的文件，保护其他进程尚未提交的资源。
+  const ASSET_NAME = /^[0-9a-f]{64}\.json$/;
+  const ASSET_REF = /[0-9a-f]{64}\.json/g;
+  const ASSET_SWEEP_INTERVAL_MS = 6 * 60 * 60 * 1000;
+  const ASSET_SWEEP_GRACE_MS = 24 * 60 * 60 * 1000;
+  const assetSweeps = new Map();
+  const backupRefCache = new Map(); // 备份文件 -> { size, mtime, refs }，备份不可变，同一进程内只扫描一次
   // Only tokens issued by successful in-memory transactions can undo a write.
   // Imports/JSON cannot manufacture a token or expose its retained scene diff.
   const undoTransactions = new WeakMap();
@@ -61,6 +69,84 @@ const ArchiveStore = (() => {
     return bytes;
   }
 
+  function coverMatchOf(matches) {
+    const first = Array.isArray(matches) ? matches[0] : null;
+    if (!first || typeof first.video_path !== 'string' || !first.video_path.trim()) return null;
+    const start_frame = Number.isInteger(first.start_frame) ? first.start_frame
+      : (Number.isInteger(first.original_start_frame) ? first.original_start_frame : 0);
+    const end_frame = Number.isInteger(first.end_frame) ? first.end_frame
+      : (Number.isInteger(first.original_end_frame) ? first.original_end_frame : start_frame);
+    return { video_path: first.video_path, start_frame, end_frame };
+  }
+
+  function summarizeMatches(matches, removed = 0) {
+    const coverMatch = coverMatchOf(matches);
+    return {
+      matches: matches.length,
+      videos: new Set(matches.map((m) => m.eagleItemId || normalize(m.video_path))).size,
+      removed,
+      ...(coverMatch ? { coverMatch } : {}),
+    };
+  }
+
+  /*
+   * 主题资源压缩（TASK-20261208-011）：大资源（matches 等）以 gzip（level 3）存储，实测体积约为原 JSON 的 6～9%，
+   * 解压用原生 zlib（16 MB 约 37 ms），同步读取比纯 JSON 慢约 25%，异步读取在线程池解压不占主线程。
+   * 资源仍按文件原始字节的 SHA-256 寻址；读取时按 gzip 魔数判断，旧的纯 JSON 资源照常读取。小资源保持纯 JSON。
+   */
+  let zlib = null;
+  try { zlib = require('zlib'); } catch { /* 无 zlib 的受限测试环境自动退回纯 JSON */ }
+  let NodeBuffer = typeof Buffer !== 'undefined' ? Buffer : null;
+  if (!NodeBuffer) { try { NodeBuffer = require('buffer').Buffer; } catch { /* 同上 */ } }
+  const canGzip = !!(zlib && typeof zlib.gzipSync === 'function' && typeof NodeBuffer?.from === 'function');
+  const GZIP_MIN_CHARS = 256 * 1024;
+  const isGzip = (raw) => typeof raw !== 'string' && raw.length > 2 && raw[0] === 0x1f && raw[1] === 0x8b;
+  function serializeAsset(value) {
+    const plain = JSON.stringify(value);
+    if (!canGzip || typeof plain !== 'string' || plain.length < GZIP_MIN_CHARS) return plain;
+    return zlib.gzipSync(NodeBuffer.from(plain, 'utf8'), { level: 3 });
+  }
+  function parseAssetRaw(raw) {
+    if (!isGzip(raw)) return JSON.parse(raw.toString('utf8'));
+    if (!zlib || typeof zlib.gunzipSync !== 'function') throw new Error('当前环境不支持读取压缩仓库资源');
+    return JSON.parse(zlib.gunzipSync(raw).toString('utf8'));
+  }
+  async function parseAssetRawAsync(raw) {
+    if (!isGzip(raw)) return JSON.parse(raw.toString('utf8'));
+    if (!zlib || typeof zlib.gunzip !== 'function') throw new Error('当前环境不支持读取压缩仓库资源');
+    const inflated = await new Promise((resolve, reject) => zlib.gunzip(raw, (error, out) => (error ? reject(error) : resolve(out))));
+    return JSON.parse(inflated.toString('utf8'));
+  }
+
+  function parseFirstArrayElement(text) {
+    let index = 0;
+    while (index < text.length && /\s/.test(text[index])) index += 1;
+    if (text[index] !== '[') return { done: false };
+    index += 1;
+    while (index < text.length && /\s/.test(text[index])) index += 1;
+    if (index >= text.length) return { done: false };
+    if (text[index] === ']') return { done: true, value: null };
+    if (text[index] !== '{') return { done: false };
+    const start = index;
+    let depth = 0;
+    let inString = false;
+    let escape = false;
+    for (; index < text.length; index += 1) {
+      const ch = text[index];
+      if (inString) {
+        if (escape) escape = false;
+        else if (ch === '\\') escape = true;
+        else if (ch === '"') inString = false;
+      } else if (ch === '"') inString = true;
+      else if (ch === '{') depth += 1;
+      else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) return { done: true, value: JSON.parse(text.slice(start, index + 1)) };
+      }
+    }
+    return { done: false };
+  }
+
   function sceneKey(match) {
     return JSON.stringify([
       match.eagleItemId || normalize(match.video_path),
@@ -70,6 +156,15 @@ const ArchiveStore = (() => {
   }
 
   const pathSceneKey = (match) => sceneKey({ ...match, eagleItemId: undefined });
+  function lookupKey(match, byPath = false) {
+    const id = (!byPath && match.eagleItemId) || normalize(match.video_path);
+    const start = match.original_start_frame ?? match.start_frame;
+    const end = match.original_end_frame ?? match.end_frame;
+    if (typeof id === 'string' && !id.includes('\0') && Number.isSafeInteger(start) && Number.isSafeInteger(end)) {
+      return `${id}\0${start}\0${end}`;
+    }
+    return byPath ? pathSceneKey(match) : sceneKey(match);
+  }
 
   // 同一份完整 Eagle 清单用于存档和会话，已知 ID 不回退到同路径的其他素材。
   function reconcileVideoReferences(entry, inventory) {
@@ -154,27 +249,44 @@ const ArchiveStore = (() => {
   // legacy (no ID), so two known items sharing a historical path stay distinct.
   function sceneLookup(matches) {
     const exact = new Map();
-    const paths = new Map();
+    let paths;
+    let legacyCount = 0;
     const indexed = [];
+    const addAlias = (index, match) => {
+      const key = lookupKey(match, true);
+      const values = paths.get(key) || new Set();
+      values.add(index);
+      paths.set(key, values);
+    };
     const set = (index, match) => {
       const previous = indexed[index];
       if (previous) {
-        if (exact.get(sceneKey(previous)) === index) exact.delete(sceneKey(previous));
-        const aliases = paths.get(pathSceneKey(previous));
-        aliases?.delete(index);
-        if (aliases?.size === 0) paths.delete(pathSceneKey(previous));
+        const previousKey = lookupKey(previous);
+        if (exact.get(previousKey) === index) exact.delete(previousKey);
+        if (paths) {
+          const previousPath = lookupKey(previous, true);
+          const aliases = paths.get(previousPath);
+          aliases?.delete(index);
+          if (aliases?.size === 0) paths.delete(previousPath);
+        }
+        if (!previous.eagleItemId) legacyCount--;
       }
       indexed[index] = match;
-      if (!exact.has(sceneKey(match))) exact.set(sceneKey(match), index);
-      const key = pathSceneKey(match);
-      const values = paths.get(key) || new Set();
-      values.add(index); paths.set(key, values);
+      if (!match.eagleItemId) legacyCount++;
+      const exactKey = lookupKey(match);
+      if (!exact.has(exactKey)) exact.set(exactKey, index);
+      if (paths) addAlias(index, match);
     };
     matches.forEach((match, index) => set(index, match));
     const find = (match) => {
-      const direct = exact.get(sceneKey(match));
+      const direct = exact.get(lookupKey(match));
       if (direct !== undefined) return direct;
-      const aliases = paths.get(pathSceneKey(match));
+      if (match.eagleItemId && !legacyCount) return undefined;
+      if (!paths) {
+        paths = new Map();
+        indexed.forEach((value, index) => addAlias(index, value));
+      }
+      const aliases = paths.get(lookupKey(match, true));
       if (aliases) for (const index of aliases) {
         if (!match.eagleItemId || !indexed[index].eagleItemId) return index;
       }
@@ -203,7 +315,7 @@ const ArchiveStore = (() => {
     return (match) => find(match) === undefined;
   }
 
-  function updatedEntry(previous, matches, recipe, view, now = new Date().toISOString()) {
+  function updatedEntry(previous, matches, recipe, view, now = new Date().toISOString(), statistics) {
     const findOld = sceneLookup(previous.matches);
     const manual = previous.matches.filter((match) => match.manualScore !== undefined);
     if (!manual.every(validManualScore)) throw new Error('仓库人工分数无效');
@@ -243,13 +355,13 @@ const ArchiveStore = (() => {
     const legacy = new Map();
     const identifiedPaths = new Set();
     matches.concat(manual.filter((_, index) => !retained.has(index))).forEach((match) => {
-      const key = sceneKey(match); const alias = pathSceneKey(match);
+      const key = lookupKey(match); const alias = lookupKey(match, true);
       if (exact.has(key) || (!match.eagleItemId && identifiedPaths.has(alias))) return;
       if (legacy.has(alias)) {
         if (!match.eagleItemId) return;
         const index = legacy.get(alias);
         const previousMatch = unique[index];
-        exact.delete(sceneKey(previousMatch));
+        exact.delete(lookupKey(previousMatch));
         unique[index] = previousMatch.manualScore ? { ...match, manualScore: previousMatch.manualScore,
           similarity: previousMatch.manualScore.value } : match;
         if (previousMatch.reviewedAt) unique[index] = { ...unique[index], reviewedAt: previousMatch.reviewedAt };
@@ -261,11 +373,29 @@ const ArchiveStore = (() => {
       else legacy.set(alias, unique.length);
       unique.push(match);
     });
+    const newKeys = [];
+    let addedCount = 0;
+    for (const match of unique) {
+      if ((!match.manualScore || statistics) && findOld(match) === undefined) {
+        addedCount++;
+        if (!match.manualScore) newKeys.push(sceneKey(match));
+      }
+    }
+    if (statistics) {
+      const findNew = sceneLookup(unique);
+      const rawFind = unique.some((match) => match.manualScore) ? sceneLookup(statistics.rawMatches) : null;
+      Object.assign(statistics, {
+        prevCount: previous.matches.length, nextCount: unique.length, addedCount,
+        removedCount: previous.matches.reduce((count, match) => count + Number(findNew(match) === undefined), 0),
+        manualCount: rawFind ? unique.reduce((count, match) => count + Number(!!match.manualScore
+          && findOld(match) !== undefined && rawFind(match) === undefined), 0) : 0,
+      });
+      delete statistics.rawMatches;
+    }
     matches = unique;
-    return { ...previous, recipe: clone(recipe), view: clone(view), matches: clone(matches), removedMatches: clone(removedMatches),
-      newKeys: matches.filter((match) => !match.manualScore && findOld(match) === undefined).map(sceneKey), updatedAt: now,
-      summary: { matches: matches.length, videos: new Set(matches.map((m) => m.eagleItemId || normalize(m.video_path))).size,
-        removed: removedMatches.length } };
+    return { ...previous, recipe: clone(recipe), view: clone(view), matches, removedMatches,
+      newKeys, updatedAt: now,
+      summary: summarizeMatches(matches, removedMatches.length) };
   }
 
   function entryChanges(previous, candidate, rawMatches) {
@@ -289,6 +419,59 @@ const ArchiveStore = (() => {
     const lockFile = `${file}.lock`;
     const recognizedTrash = new WeakSet();
     const digest = (value) => crypto.createHash('sha256').update(value).digest('hex');
+    // 先登记当前清单与全部备份（含无效备份）中出现的资源名，任一备份不可读则放弃本次清理。
+    function sweepAssets(currentText, { force = false } = {}) {
+      const now = Date.now();
+      const key = normalize(assetsDir);
+      if (!force && now - (assetSweeps.get(key) || 0) < ASSET_SWEEP_INTERVAL_MS) return { removed: 0, bytes: 0, skipped: true };
+      assetSweeps.set(key, now);
+      if (!fs.existsSync(assetsDir)) return { removed: 0, bytes: 0 };
+      const referenced = new Set(String(currentText).match(ASSET_REF) || []);
+      if (fs.existsSync(backupsDir)) {
+        for (const name of fs.readdirSync(backupsDir)) {
+          const filename = path.join(backupsDir, name);
+          try {
+            const stat = fs.statSync(filename);
+            if (!stat.isFile()) continue;
+            let cached = backupRefCache.get(filename);
+            if (!cached || cached.size !== stat.size || cached.mtime !== stat.mtimeMs) {
+              let refs = null;
+              // 迁移遗留的 v1 单文件备份（如 138 MB legacy-v1.json）全量内嵌 matches，不含外部资源引用，只读头部跳过全文件扫描。
+              if (stat.size > 1024 * 1024 && !ownedBackup.test(name) && typeof fs.openSync === 'function' && typeof NodeBuffer?.allocUnsafe === 'function') {
+                const fd = fs.openSync(filename, 'r');
+                try {
+                  const head = NodeBuffer.allocUnsafe(512);
+                  const n = fs.readSync(fd, head, 0, head.length, 0);
+                  if (/^\s*\{\s*"version"\s*:\s*1\b/.test(head.toString('utf8', 0, n))) refs = [];
+                } finally { fs.closeSync(fd); }
+              }
+              if (refs === null) refs = [...new Set(fs.readFileSync(filename, 'utf8').match(ASSET_REF) || [])];
+              cached = { size: stat.size, mtime: stat.mtimeMs, refs };
+              backupRefCache.set(filename, cached);
+            }
+            cached.refs.forEach((ref) => referenced.add(ref));
+          } catch { return { removed: 0, bytes: 0, aborted: true }; }
+        }
+      }
+      let removed = 0;
+      let bytes = 0;
+      for (const name of fs.readdirSync(assetsDir)) {
+        if (!ASSET_NAME.test(name) || referenced.has(name)) continue;
+        const filename = path.join(assetsDir, name);
+        try {
+          const stat = fs.statSync(filename);
+          if (now - stat.mtimeMs < ASSET_SWEEP_GRACE_MS) continue;
+          fs.unlinkSync(filename);
+          removed += 1;
+          bytes += stat.size;
+        } catch { /* 被占用或已删除时跳过 */ }
+      }
+      return { removed, bytes };
+    }
+    // 复用已存在的资源时刷新修改时间，避免被其他进程的清理当作过期孤儿删除。
+    function touchAsset(target) {
+      try { const time = new Date(); fs.utimesSync(target, time, time); } catch { /* 只读时保持原样 */ }
+    }
     const ownedBackup = /^\d{13}-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json$/;
     function revisionHighWater(data) {
       const revisions = [data.revision, ...data.entries.map((entry) => entry.revision),
@@ -333,7 +516,11 @@ const ArchiveStore = (() => {
     };
     function decodeAsset(ref, raw) {
       if (`${digest(raw)}.json` !== ref) throw new Error('仓库资源校验失败，原文件已保留');
-      return JSON.parse(raw);
+      return parseAssetRaw(raw);
+    }
+    async function decodeAssetAsync(ref, raw) {
+      if (`${digest(raw)}.json` !== ref) throw new Error('仓库资源校验失败，原文件已保留');
+      return parseAssetRawAsync(raw);
     }
     function checkAsset(key, value) {
       const valid = key === 'matches' ? Array.isArray(value) && value.every((match) => validMatch(match))
@@ -344,27 +531,28 @@ const ArchiveStore = (() => {
       if (!valid) throw new Error('仓库资源内容无效，请从备份恢复');
       return value;
     }
-    function lazyAsset(object, key, ref) {
+    function lazyAsset(object, key, ref, available) {
       const filename = assetPath(ref);
-      if (!fs.existsSync(filename)) throw new Error('仓库资源缺失');
+      if (available ? !available.has(ref) : !fs.existsSync(filename)) throw new Error('仓库资源缺失');
       references.set(object, { ...(references.get(object) || {}), [key]: ref });
       Object.defineProperty(object, key, { enumerable: true, configurable: true,
-        get() { const value = checkAsset(key, decodeAsset(ref, fs.readFileSync(filename, 'utf8')));
+        get() { const value = checkAsset(key, decodeAsset(ref, fs.readFileSync(filename)));
           Object.defineProperty(object, key, { value, enumerable: true, configurable: true, writable: true });
           return value; },
         set(value) { Object.defineProperty(object, key, { value, enumerable: true, configurable: true, writable: true }); },
       });
     }
-    function saveAsset(value) {
-      const raw = JSON.stringify(value);
+    function saveAsset(value, directory = assetsDir) {
+      const raw = serializeAsset(value);
       const ref = `${digest(raw)}.json`;
-      const target = assetPath(ref);
+      const target = path.join(directory, ref);
       if (!fs.existsSync(target)) {
-        fs.mkdirSync(assetsDir, { recursive: true });
+        fs.mkdirSync(directory, { recursive: true });
         const temp = `${target}.${crypto.randomUUID()}.tmp`;
-        try { fs.writeFileSync(temp, raw, { encoding: 'utf8', flag: 'wx' }); fs.renameSync(temp, target); }
+        try { fs.writeFileSync(temp, raw, typeof raw === 'string' ? { encoding: 'utf8', flag: 'wx' } : { flag: 'wx' }); fs.renameSync(temp, target); }
         finally { if (fs.existsSync(temp)) fs.unlinkSync(temp); }
-      } else if (`${digest(fs.readFileSync(target, 'utf8'))}.json` !== ref) throw new Error('仓库资源校验失败，未覆盖原文件');
+      } else if (`${digest(fs.readFileSync(target))}.json` !== ref) throw new Error('仓库资源校验失败，未覆盖原文件');
+      else touchAsset(target);
       return ref;
     }
     function packEntry(entry) {
@@ -380,27 +568,50 @@ const ArchiveStore = (() => {
         } else packed[key] = entry[key];
       });
       if (!entry.summary || !Object.getOwnPropertyDescriptor(entry, 'matches')?.get) {
-        packed.summary = { matches: entry.matches.length,
-          videos: new Set(entry.matches.map((m) => m.eagleItemId || normalize(m.video_path))).size };
+        packed.summary = summarizeMatches(entry.matches, 0);
       }
       packed.summary = { ...packed.summary, removed: Object.getOwnPropertyDescriptor(entry, 'removedMatches')?.get
         && Number.isSafeInteger(entry.summary?.removed) ? entry.summary.removed : (entry.removedMatches || []).length };
       return packed;
     }
-    async function hydrateEntry(entry, keys = ['matches', 'recipe', 'cover', 'removedMatches']) {
+    async function hydrateEntry(entry, keys = ['matches', 'recipe', 'cover', 'removedMatches'], target = entry) {
       await Promise.all(keys.map(async (key) => {
         const ref = references.get(entry)?.[key];
-        if (!ref || !Object.getOwnPropertyDescriptor(entry, key)?.get) return;
-        const value = checkAsset(key, decodeAsset(ref, await fs.promises.readFile(assetPath(ref), 'utf8')));
-        Object.defineProperty(entry, key, { value, enumerable: true, configurable: true, writable: true });
+        if (!ref || !Object.getOwnPropertyDescriptor(entry, key)?.get) {
+          if (target !== entry) target[key] = entry[key];
+          return;
+        }
+        const value = checkAsset(key, await decodeAssetAsync(ref, await fs.promises.readFile(assetPath(ref))));
+        Object.defineProperty(target, key, { value, enumerable: true, configurable: true, writable: true });
       }));
-      return entry;
+      return target;
     }
 
-    function unpackEntry(entry) {
+    async function readCoverMatchAsync(entry) {
+      if (entry?.summary?.coverMatch?.video_path) return entry.summary.coverMatch;
+      if (entry?.summary?.matches === 0) return null;
+      const ref = references.get(entry)?.matches;
+      if (!ref || !Object.getOwnPropertyDescriptor(entry, 'matches')?.get) {
+        return coverMatchOf(entry?.matches);
+      }
+      if (typeof NodeBuffer?.allocUnsafe === 'function') {
+        const handle = await fs.promises.open(assetPath(ref), 'r');
+        let parsed;
+        try {
+          const chunk = NodeBuffer.allocUnsafe(8192);
+          const { bytesRead } = await handle.read(chunk, 0, chunk.length, 0);
+          parsed = parseFirstArrayElement(chunk.toString('utf8', 0, bytesRead));
+        } finally { await handle.close(); }
+        if (parsed.done) return parsed.value ? coverMatchOf([parsed.value]) : null;
+      }
+      const loaded = await hydrateEntry(entry, ['matches'], {});
+      return coverMatchOf(loaded.matches);
+    }
+
+    function unpackEntry(entry, available) {
       if (entry && typeof entry === 'object') entry.favorite = entry.favorite === true;
       for (const key of ['matches', 'recipe', 'cover', 'removedMatches']) {
-        if (entry?.[`${key}Ref`]) { lazyAsset(entry, key, entry[`${key}Ref`]); delete entry[`${key}Ref`]; }
+        if (entry?.[`${key}Ref`]) { lazyAsset(entry, key, entry[`${key}Ref`], available); delete entry[`${key}Ref`]; }
       }
       return entry && typeof entry.id === 'string' && typeof entry.name === 'string'
         && (references.get(entry)?.matches || (Array.isArray(entry.matches)
@@ -422,7 +633,7 @@ const ArchiveStore = (() => {
       return recognizedTrash.has(item) ? { ...item, entry: packEntry(item.entry) } : item;
     }
 
-    function validate(data) {
+    function validate(data, available) {
       if (![1, 2, 3].includes(data.version) || !Array.isArray(data.entries) || !Array.isArray(data.categories)
           || !Array.isArray(data.imported) || normalize(data.library) !== normalize(library)) {
         throw new Error('仓库格式不支持或已损坏，已保留原文件；可从备份恢复');
@@ -433,7 +644,7 @@ const ArchiveStore = (() => {
       data.entries = data.entries.filter((entry) => {
         const original = entry && typeof entry === 'object' ? { ...entry } : entry;
         try {
-          if (!unpackEntry(entry) || ids.has(entry.id)) {
+          if (!unpackEntry(entry, available) || ids.has(entry.id)) {
             data.quarantine.push({ reason: '主题结构无效或 ID 重复', value: original }); return false;
           }
         } catch { data.quarantine.push({ reason: '主题资源缺失或引用无效', value: original }); return false; }
@@ -445,7 +656,7 @@ const ArchiveStore = (() => {
         // Decode only recognized records. Keep unknown or broken originals as
         // evidence, without leaving getters that could throw on the next write.
         const original = { ...item, entry: { ...item.entry } };
-        try { if (unpackEntry(item.entry)) { recognizedTrash.add(item); return item; } }
+        try { if (unpackEntry(item.entry, available)) { recognizedTrash.add(item); return item; } }
         catch { /* Preserve the original resource references. */ }
         return original;
       });
@@ -468,14 +679,18 @@ const ArchiveStore = (() => {
 
     function read() {
       const raw = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
+      return parseListing(raw);
+    }
+
+    function parseListing(raw, available) {
       let data;
-      try { data = raw == null ? { version: 2, library, revision: 0, categories: [], entries: [], imported: [], trash: [], quarantine: [] } : validate(JSON.parse(raw)); }
+      try { data = raw == null ? { version: 2, library, revision: 0, categories: [], entries: [], imported: [], trash: [], quarantine: [] } : validate(JSON.parse(raw), available); }
       catch { throw new Error('仓库格式不支持或已损坏，已保留原文件；请使用备份恢复'); }
       Object.defineProperty(data, '_fingerprint', { value: raw == null ? null : digest(raw) });
       return data;
     }
 
-    function write(data, { preserveHistory = false } = {}) {
+    function write(data, { preserveHistory = false, update } = {}) {
       fs.mkdirSync(dir, { recursive: true });
       const temporary = `${file}.${crypto.randomUUID()}.tmp`;
       let locked = false;
@@ -484,7 +699,10 @@ const ArchiveStore = (() => {
         try { fs.writeFileSync(lockFile, JSON.stringify({ token: crypto.randomUUID(), pid: require('process').pid, createdAt: new Date().toISOString() }), { encoding: 'utf8', flag: 'wx' }); locked = true; }
         catch { throw new Error('仓库正在被其他窗口写入，请稍后重试；异常退出遗留锁请在关闭所有插件窗口后恢复'); }
         const previous = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
-        if ((previous == null ? null : digest(previous)) !== data._fingerprint) throw new Error('仓库已被其他操作更新，请重新打开后重试');
+        if (update) {
+          data = parseListing(previous);
+          if (!update(data)) return;
+        } else if ((previous == null ? null : digest(previous)) !== data._fingerprint) throw new Error('仓库已被其他操作更新，请重新打开后重试');
         if (previous != null) {
           fs.mkdirSync(backupsDir, { recursive: true });
           fs.writeFileSync(path.join(backupsDir, `${Date.now()}-${crypto.randomUUID()}.json`), previous, { encoding: 'utf8', flag: 'wx' });
@@ -510,7 +728,7 @@ const ArchiveStore = (() => {
           try {
             for (const key of ['matches', 'recipe', 'cover', 'removedMatches']) {
               const ref = references.get(item.entry)?.[key];
-              const value = ref ? decodeAsset(ref, fs.readFileSync(assetPath(ref), 'utf8')) : item.entry[key];
+              const value = ref ? decodeAsset(ref, fs.readFileSync(assetPath(ref))) : item.entry[key];
               if (key === 'matches' || value != null) checkAsset(key, value);
             }
             return false;
@@ -523,9 +741,11 @@ const ArchiveStore = (() => {
         // Prune only after a successful commit, and only valid, owned backups.
         // Corrupt/unknown files are evidence and must not be silently deleted.
         try {
-          if (!preserveHistory) backups().filter((item) => item.valid && ownedBackup.test(item.name))
+          if (!preserveHistory) backups(ownedBackup).filter((item) => item.valid && ownedBackup.test(item.name))
             .slice(policy.backupCount).forEach((item) => fs.unlinkSync(path.join(backupsDir, item.name)));
         } catch { /* Cleanup failure must not report a successfully committed write as failed. */ }
+        // 仍在写锁内：清单已提交、备份已淘汰，此时回收不再被任何清单或备份引用的资源。
+        try { if (!preserveHistory) sweepAssets(JSON.stringify(packed)); } catch { /* 清理失败不影响已提交的写入 */ }
       } finally {
         try {
           if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
@@ -534,30 +754,56 @@ const ArchiveStore = (() => {
       }
     }
 
+    const legacyDir = path.join(root, 'saves');
+    const listingWarnings = (data) => data.quarantine.length ? [`${data.quarantine.length} 项损坏内容已隔离，原始内容仍保留`] : [];
+    function importLegacy(data, name, raw, warnings) {
+      const old = JSON.parse(raw);
+      if (!old.library) { warnings.push('有旧存档缺少所属库信息，原文件已保留'); return; }
+      if (normalize(old.library) !== normalize(library)) return;
+      if (!Array.isArray(old.matches)) throw new Error('结果格式无效');
+      data.entries.push({ id: crypto.randomUUID(), name: old.query || '未命名', categoryId: '',
+        favorite: false,
+        createdAt: old.savedAt || '', updatedAt: old.savedAt || '',
+        query: old.query || '', recipe: null, view: { minDur: 0, sortBy: 'sim', grouped: false },
+        matches: old.matches, newKeys: [], legacy: true });
+      data.imported.push(name);
+    }
+
     function list() {
       const data = read();
-      const legacyDir = path.join(root, 'saves');
-      const warnings = data.quarantine.length ? [`${data.quarantine.length} 项损坏内容已隔离，原始内容仍保留`] : [];
-      let changed = false;
+      const warnings = listingWarnings(data);
+      const before = data.imported.length;
       if (fs.existsSync(legacyDir)) {
-        for (const name of fs.readdirSync(legacyDir).filter((name) => name.endsWith('.json'))) {
-          if (data.imported.includes(name)) continue;
-          try {
-            const old = JSON.parse(fs.readFileSync(path.join(legacyDir, name), 'utf8'));
-            if (!old.library) { warnings.push('有旧存档缺少所属库信息，原文件已保留'); continue; }
-            if (normalize(old.library) !== normalize(library)) continue;
-            if (!Array.isArray(old.matches)) throw new Error('结果格式无效');
-            data.entries.push({ id: crypto.randomUUID(), name: old.query || '未命名', categoryId: '',
-              favorite: false,
-              createdAt: old.savedAt || '', updatedAt: old.savedAt || '',
-              query: old.query || '', recipe: null, view: { minDur: 0, sortBy: 'sim', grouped: false },
-              matches: old.matches, newKeys: [], legacy: true });
-            data.imported.push(name);
-            changed = true;
-          } catch { warnings.push('有旧存档无法读取，原文件已保留'); }
+        for (const name of fs.readdirSync(legacyDir)) {
+          if (!name.endsWith('.json') || data.imported.includes(name)) continue;
+          try { importLegacy(data, name, fs.readFileSync(path.join(legacyDir, name), 'utf8'), warnings); }
+          catch { warnings.push('有旧存档无法读取，原文件已保留'); }
         }
       }
-      if (changed) write(data);
+      if (data.imported.length !== before) write(data);
+      return { ...data, warnings };
+    }
+
+    async function listAsync() {
+      const optional = (request, missing) => request.catch((error) => {
+        if (error.code === 'ENOENT') return missing;
+        throw error;
+      });
+      const [raw, legacy] = await Promise.all([
+        optional(fs.promises.readFile(file, 'utf8'), null),
+        optional(fs.promises.readdir(legacyDir), []),
+      ]);
+      // 已发布清单引用的资源先于清单落盘，在读取清单后枚举资源。
+      const refs = raw == null ? [] : await optional(fs.promises.readdir(assetsDir), []);
+      const data = parseListing(raw, new Set(refs));
+      const warnings = listingWarnings(data);
+      const before = data.imported.length;
+      for (const name of legacy) {
+        if (!name.endsWith('.json') || data.imported.includes(name)) continue;
+        try { importLegacy(data, name, await fs.promises.readFile(path.join(legacyDir, name), 'utf8'), warnings); }
+        catch { warnings.push('有旧存档无法读取，原文件已保留'); }
+      }
+      if (data.imported.length !== before) write(data);
       return { ...data, warnings };
     }
 
@@ -572,9 +818,7 @@ const ArchiveStore = (() => {
         const count = entry.matches.length;
         if (!reconcileVideoReferences(entry, inventory)) continue;
         entry.revision = (entry.revision || 0) + 1;
-        entry.summary = { matches: entry.matches.length,
-          videos: new Set(entry.matches.map((match) => match.eagleItemId || normalize(match.video_path))).size,
-          removed: (entry.removedMatches || []).length };
+        entry.summary = summarizeMatches(entry.matches, (entry.removedMatches || []).length);
         topics += 1;
         matches += count - entry.matches.length;
       }
@@ -592,10 +836,11 @@ const ArchiveStore = (() => {
       let matches = 0;
       for (const entry of data.entries) {
         if (entry.sourceLibrary && normalize(entry.sourceLibrary) !== normalize(library)) continue;
-        await hydrateEntry(entry, ['matches']);
-        const count = (entry.matches || []).filter(missing).length;
+        const loaded = await hydrateEntry(entry, ['matches'], {});
+        const entryMatches = loaded.matches || [];
+        const count = entryMatches.filter(missing).length;
         if (!count) continue;
-        affected.push({ id: entry.id, name: entry.name, count, total: entry.matches.length });
+        affected.push({ id: entry.id, name: entry.name, count, total: entryMatches.length });
         matches += count;
       }
       affected.sort((a, b) => b.count - a.count);
@@ -657,10 +902,238 @@ const ArchiveStore = (() => {
         throw new Error('主题已被其他操作更新，请重新打开后重试');
       }
       if ((entry.revision || 0) !== (data.entries[index].revision || 0)) throw new Error('主题已被其他操作更新，请重新打开后重试');
-      const replacement = { ...clone(entry), categoryId: resolveCategory(data, entry.categoryId), revision: (entry.revision || 0) + 1 };
+      const replacement = { ...entry, categoryId: resolveCategory(data, entry.categoryId), revision: (entry.revision || 0) + 1 };
       data.entries[index] = replacement;
       write(data);
       return replacement;
+    }
+
+    function batchSession(pathIds) {
+      pathIds = pathIds && typeof pathIds.get === 'function' && typeof pathIds.set === 'function' ? pathIds : new Map();
+      const initial = new Map(read().entries.map((entry) => [entry.id, entry]));
+      const loadedRecipes = new Map();
+      const staged = new Map();
+      let directory;
+      let compact;
+      let compactResults;
+      let requestScopes = [];
+      let requestScope;
+      const prepareResponse = () => {
+        if (!directory) directory = fs.mkdtempSync(path.join(dir, '.batch-'));
+        return path.join(directory, 'search-response.json');
+      };
+      const prepareRequest = () => {
+        prepareResponse();
+        return path.join(directory, 'search-request.json');
+      };
+      const loadPathIds = () => {
+        const filename = prepareRequest();
+        for (const [path, id] of JSON.parse(fs.readFileSync(filename, 'utf8'))) pathIds.set(path, id);
+        fs.unlinkSync(filename);
+      };
+      const postRequest = (address, payload, output, timeout, signal) => new Promise((resolve, reject) => {
+        const url = new (require('url').URL)(address);
+        const protocol = url.protocol === 'https:' ? require('https') : require('http');
+        const request = protocol.request(url, { method: 'POST', signal, headers: {
+          'Content-Type': 'application/json; charset=utf-8', 'Content-Length': payload.length, 'Accept-Encoding': 'gzip',
+        } }, async (response) => {
+          try {
+            const streams = [response];
+            if (response.headers['content-encoding'] === 'gzip') streams.push(require('zlib').createGunzip());
+            await require('stream/promises').pipeline(...streams, fs.createWriteStream(output), { signal });
+            resolve(response.statusCode);
+          } catch (error) { reject(error); }
+        });
+        const timer = require('timers').setTimeout(() => {
+          const error = new Error('请求超时，搜索服务可能仍在计算');
+          error.name = 'TimeoutError';
+          request.destroy(error);
+        }, timeout);
+        request.once('error', reject);
+        request.once('close', () => require('timers').clearTimeout(timer));
+        request.end(payload);
+      });
+      const requestUpdate = async (address, timeout, signal, transport = postRequest) => {
+        const filename = prepareRequest();
+        let payload = fs.readFileSync(filename);
+        fs.unlinkSync(filename);
+        const body = JSON.parse(payload.toString());
+        if (body?.image_base64 && typeof body.image_base64 === 'object'
+            && typeof body.image_base64.__archiveRecipeImage === 'string') {
+          const stored = loadedRecipes.get(body.image_base64.__archiveRecipeImage)?.payload?.image_base64;
+          if (typeof stored !== 'string') throw new Error('查询图片数据缺失，请重新更新');
+          body.image_base64 = stored;
+          payload = require('buffer').Buffer.from(JSON.stringify(body), 'utf8');
+        }
+        const { scopes, allowed_video_paths: paths } = body;
+        requestScopes = (scopes || []).map((paths) => new Set(paths));
+        requestScope = paths == null ? null : new Set(paths);
+        const output = prepareResponse();
+        const status = await transport(address, payload, output, timeout, signal);
+        if (status >= 200 && status < 300) return { ok: true, status, data: { archiveResponse: true } };
+        let error;
+        try { error = JSON.parse(fs.readFileSync(output, 'utf8'))?.error; }
+        catch (failure) { if (failure.name !== 'SyntaxError') throw failure; }
+        finally { fs.unlinkSync(output); }
+        return { ok: false, status, data: { error: typeof error === 'string' ? error : `搜索服务返回 HTTP ${status}` } };
+      };
+      const readResponse = () => {
+        const filename = prepareResponse();
+        try {
+          const data = JSON.parse(fs.readFileSync(filename, 'utf8'));
+          if (!data?.success) throw new Error(data?.error || '更新搜索失败');
+          return data;
+        } finally {
+          if (fs.existsSync(filename)) fs.unlinkSync(filename);
+        }
+      };
+      const setCompact = (tables, scopes) => {
+        if (!tables) { compact = null; compactResults = null; return; }
+        const { video_paths, source_lances, scenes, frame_offsets } = tables;
+        const paths = video_paths.map(normalize);
+        const normalizedScopes = (scopes || []).map((scope) => scope == null ? null
+          : typeof scope.has === 'function' ? scope : new Set(scope));
+        compact = { video_paths, source_lances, scenes, frame_offsets, paths, scopes: normalizedScopes,
+          ids: paths.map((path) => pathIds.get(path)), names: video_paths.map((path) => path.split(/[\\/]/).pop()) };
+      };
+      const setCompactFile = () => {
+        const data = readResponse();
+        if (!data.compact || !data.results) throw new Error('批量搜索响应格式无效');
+        setCompact(data, requestScopes);
+        compactResults = data.results;
+        return Object.keys(compactResults);
+      };
+      const assertVersion = (current, expected) => {
+        if (!current) throw new Error('主题已被删除');
+        if (current.updatedAt !== expected.updatedAt || (current.revision || 0) !== (expected.revision || 0)) {
+          throw new Error('主题已被其他操作更新，请重新打开后重试');
+        }
+      };
+      const loadRecipe = async ({ id, updatedAt, revision }) => {
+        const entry = initial.get(id);
+        assertVersion(entry, { id, updatedAt, revision });
+        const hydrated = await hydrateEntry(entry, ['recipe'], {});
+        const recipe = hydrated.recipe || null;
+        if (!recipe) return null;
+        loadedRecipes.set(id, recipe);
+        if (!recipe.payload?.composition && typeof recipe.payload?.image_base64 === 'string'
+            && recipe.payload.image_base64.length > 8192) {
+          return { ...recipe, payload: { ...recipe.payload, image_base64: { __archiveRecipeImage: id } } };
+        }
+        return recipe;
+      };
+      const review = async ({ id, updatedAt, revision }, recipe, rawMatches) => {
+        const entry = initial.get(id);
+        const expected = { id, updatedAt, revision };
+        assertVersion(entry, expected);
+        const needsRecipe = recipe == null || !!recipe?.payload?.image_base64?.__archiveRecipeImage;
+        const previous = await hydrateEntry(entry, needsRecipe ? ['matches', 'removedMatches', 'recipe'] : ['matches', 'removedMatches'],
+          { view: entry.view });
+        if (needsRecipe) recipe = loadedRecipes.get(id) || previous.recipe;
+        previous.matches = previous.matches.map((match) => {
+          if (match.eagleItemId) return match;
+          const eagleItemId = pathIds.get(normalize(match.video_path));
+          return eagleItemId ? { ...match, eagleItemId } : match;
+        });
+        const stats = { rawMatches };
+        const updated = updatedEntry(previous, rawMatches, recipe, entry.view, undefined, stats);
+        if (!stats.addedCount && !stats.removedCount) return stats;
+        if (!directory) directory = fs.mkdtempSync(path.join(dir, '.batch-'));
+        const refs = {};
+        for (const key of ['matches', 'recipe', 'removedMatches']) {
+          refs[key] = saveAsset(checkAsset(key, updated[key]), directory);
+        }
+        staged.set(id, { expected, refs, query: recipe.query, updatedAt: updated.updatedAt,
+          newKeys: updated.newKeys, summary: updated.summary });
+        return stats;
+      };
+      const reviewCompact = (entry, recipe, result, scopeIndex) => {
+        if (typeof result === 'string') {
+          const id = result;
+          result = compactResults[id];
+          delete compactResults[id];
+        }
+        const { video_paths, source_lances, scenes, frame_offsets, paths, scopes, ids, names } = compact;
+        const scope = scopes[scopeIndex];
+        const query = result.query_plan?.queries?.[0];
+        const matches = [];
+        for (const [sceneIndex, similarity, matched_frame, provenance] of result.hits) {
+          const [video, original_start_frame, original_end_frame, fps, lance, duration_seconds, duration_display,
+            start, end, start_frame, end_frame, duration_frames] = scenes[sceneIndex];
+          if (!ids[video] || (scope && !scope.has(paths[video]))) continue;
+          const matched_queries = provenance || [{ id: query.id, text: query.text, lang: query.lang,
+            source: query.source, reason: query.reason ?? '', similarity }];
+          matches.push({ video_path: video_paths[video], video_name: names[video], eagleItemId: ids[video],
+            fps, source_lance: source_lances[lance], start, end, duration_seconds, duration_display,
+            duration_frames, start_frame, end_frame,
+            ...(frame_offsets ? { original_start_frame, original_end_frame } : {}),
+            similarity, matched_frame, matched_queries, query_count: matched_queries.length });
+        }
+        return review(entry, recipe, matches);
+      };
+      const reviewFile = (entry, recipe) => {
+        const data = readResponse();
+        if (!Array.isArray(data.matches)) throw new Error('更新搜索响应缺少片段');
+        return review(entry, recipe, data.matches.flatMap((match) => {
+          const path = normalize(match.video_path);
+          const id = pathIds.get(path);
+          if (!id || (requestScope && !requestScope.has(path)) || (match.eagleItemId && match.eagleItemId !== id)) return [];
+          return [{ ...match, eagleItemId: id }];
+        }));
+      };
+      const countNewMatches = async (expected, matches) => {
+        const entry = initial.get(expected.id);
+        assertVersion(entry, expected);
+        const previous = await hydrateEntry(entry, ['matches', 'removedMatches'], {});
+        const known = sceneLookup([...previous.matches, ...(previous.removedMatches || []).map((record) => record.match)]);
+        const hits = matches.filter((match) => known(match) === undefined);
+        return { hits: hits.length, videos: new Set(hits.map((match) => match.eagleItemId)).size };
+      };
+      const replaceBatch = (ids) => {
+        const succeeded = [];
+        const failed = [];
+        const ready = [];
+        const published = new Set();
+        for (const id of new Set(ids)) {
+          const item = staged.get(id);
+          try {
+            if (!item) throw new Error('主题缺少已计算的更新结果');
+            fs.mkdirSync(assetsDir, { recursive: true });
+            for (const ref of Object.values(item.refs)) {
+              if (published.has(ref)) continue;
+              const target = assetPath(ref);
+              try { fs.linkSync(path.join(directory, ref), target); }
+              catch (error) {
+                if (error.code !== 'EEXIST') throw error;
+                if (`${digest(fs.readFileSync(target))}.json` !== ref) throw new Error('仓库资源校验失败，未覆盖原文件');
+                touchAsset(target);
+              }
+              published.add(ref);
+            }
+            ready.push(item);
+          } catch (error) { failed.push({ id, message: error.message }); }
+        }
+        if (ready.length) {
+          write(null, { preserveHistory: true, update(data) {
+            const indices = new Map(data.entries.map((entry, index) => [entry.id, index]));
+            for (const item of ready) {
+              const { id } = item.expected;
+              const index = indices.get(id);
+              const current = data.entries[index];
+              try { assertVersion(current, item.expected); }
+              catch (error) { failed.push({ id, message: error.message }); continue; }
+              for (const [key, ref] of Object.entries(item.refs)) lazyAsset(current, key, ref);
+              Object.assign(current, { query: item.query, legacy: false, updatedAt: item.updatedAt,
+                newKeys: item.newKeys, summary: item.summary, revision: (current.revision || 0) + 1 });
+              succeeded.push({ id, count: item.summary.matches, newCount: item.newKeys.length });
+            }
+            return succeeded.length > 0;
+          } });
+        }
+        return { succeeded, failed };
+      };
+      const close = () => { if (directory) fs.rmSync(directory, { recursive: true, force: true }); };
+      return { prepareRequest, loadPathIds, loadRecipe, requestUpdate, setCompact, setCompactFile, review, reviewCompact, reviewFile, countNewMatches, replaceBatch, close };
     }
 
     function editMatches(id, keys, expectedUpdatedAt, expectedRevision, restoring) {
@@ -704,9 +1177,7 @@ const ArchiveStore = (() => {
       if (!changed.length) return { entry: clone(entry), keys: [] };
       const live = new Set(entry.matches.map(sceneKey));
       entry.newKeys = (entry.newKeys || []).filter((key) => live.has(key));
-      entry.summary = { matches: entry.matches.length,
-        videos: new Set(entry.matches.map((match) => match.eagleItemId || normalize(match.video_path))).size,
-        removed: entry.removedMatches.length };
+      entry.summary = summarizeMatches(entry.matches, entry.removedMatches.length);
       entry.revision = (entry.revision || 0) + 1;
       // Resolve and validate all resources before committing, so a broken
       // recipe/cover cannot make the returned snapshot fail after a write.
@@ -844,9 +1315,7 @@ const ArchiveStore = (() => {
       // Count nested scene metadata too, but do not retain recipe/cover or whole
       // result arrays. The undo manager enforces its byte budget using this estimate.
       const undoBytes = retainedBytes(transaction) + 512;
-      entry.summary = { matches: matches.length,
-        videos: new Set(matches.map((match) => match.eagleItemId || normalize(match.video_path))).size,
-        removed: entry.removedMatches.length };
+      entry.summary = summarizeMatches(matches, entry.removedMatches.length);
       entry.revision = (entry.revision || 0) + 1;
       // Hydrate recipe/cover too before commit; callers never receive a failed
       // operation after the manifest has already been successfully replaced.
@@ -891,9 +1360,7 @@ const ArchiveStore = (() => {
       };
       restoreField('removedMatches', transaction.removedState, restoredRemoved);
       restoreField('newKeys', transaction.newKeysState, restoredKeys);
-      entry.summary = { matches: entry.matches.length,
-        videos: new Set(entry.matches.map((match) => match.eagleItemId || normalize(match.video_path))).size,
-        removed: restoredRemoved.length };
+      entry.summary = summarizeMatches(entry.matches, restoredRemoved.length);
       entry.revision = (entry.revision || 0) + 1;
       // Hydrate/check all required resources before the commit. Failure keeps
       // both the current manifest and the token available for an explicit retry.
@@ -944,11 +1411,12 @@ const ArchiveStore = (() => {
       return { results };
     }
 
-    function setCover(id, cover, expectedUpdatedAt) {
+    function setCover(id, cover, expectedUpdatedAt, expectedRevision) {
       const data = read();
       const entry = data.entries.find((value) => value.id === id);
       if (!entry) throw new Error('主题已被删除');
-      if (expectedUpdatedAt != null && entry.updatedAt !== expectedUpdatedAt) {
+      if ((expectedUpdatedAt != null && entry.updatedAt !== expectedUpdatedAt)
+          || (expectedRevision != null && (entry.revision || 0) !== expectedRevision)) {
         throw new Error('主题结果已更新，请重新打开后设置封面');
       }
       if (cover != null) {
@@ -1056,9 +1524,11 @@ const ArchiveStore = (() => {
       data.entries.push(entry); data.trash.splice(index, 1); write(data); return entry;
     }
 
-    function backups() {
+    // nameFilter：只解析名称匹配的备份。淘汰旧备份时只需要自有备份，避免每次保存都完整解析迁移遗留的大型备份。
+    function backups(nameFilter = null) {
       if (!fs.existsSync(backupsDir)) return [];
-      return fs.readdirSync(backupsDir).filter((name) => /^[\w-]+\.json$/.test(name)).sort().reverse().map((name) => {
+      return fs.readdirSync(backupsDir).filter((name) => /^[\w-]+\.json$/.test(name) && (!nameFilter || nameFilter.test(name)))
+        .sort().reverse().map((name) => {
         try {
           const filename = path.join(backupsDir, name);
           const stat = fs.statSync(filename);
@@ -1222,39 +1692,140 @@ const ArchiveStore = (() => {
       write(data); return count;
     }
 
-    function runBundleWorker(action, text, options = {}) {
+    function startArchiveWorker(workerData) {
+      const filename = path.join(root, 'js', 'archiveWorker.js');
+      if (!fs.existsSync(filename)) throw new Error('当前安装缺少仓库后台处理程序，请更新插件后重试');
+      const runtime = require('process');
+      if (runtime.versions?.electron) {
+        // Eagle's renderer (Electron 22.3.7) exposes worker_threads, but its V8
+        // platform cannot create Workers. Start the same executable in standalone
+        // Node mode with JSON IPC: Node 16's `advanced` IPC calls v8.serialize()
+        // which shrinks >64 KiB backing stores via Reallocate, corrupting V8
+        // Sandbox placeholders on Windows and crashing ArrayBufferSweeper (487).
+        const child = require('child_process').fork(filename, [], {
+          execPath: runtime.execPath, execArgv: [], windowsHide: true, serialization: 'json',
+          env: { ...runtime.env, ELECTRON_RUN_AS_NODE: '1' }, stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+        });
+        const postMessage = (message) => child.send(message, (error) => { if (error) child.emit('error', error); });
+        postMessage(workerData);
+        return { postMessage, on: child.on.bind(child), once: child.once.bind(child),
+          terminate: async () => child.kill() };
+      }
+      let Worker;
+      try { ({ Worker } = require('worker_threads')); }
+      catch { throw new Error('当前环境不支持仓库后台处理，请升级 Eagle 后重试'); }
+      return new Worker(filename, { workerData });
+    }
+
+    function membershipIndex() {
+      const data = read();
+      const signatureOf = (entries) => JSON.stringify(entries.map((entry) => [entry.id, entry.name, entry.revision, entry.updatedAt]));
+      const signature = signatureOf(data.entries);
+      const topics = [];
+      const byId = new Map();
+      const pathToIds = new Map();
+      const legacyByPath = new Map();
+      const pathHashCache = new Map();
+      const hashPath = (normPath) => {
+        let cached = pathHashCache.get(normPath);
+        if (cached === undefined) {
+          cached = crypto.createHash('sha256').update(normPath).digest('base64').slice(0, 22);
+          pathHashCache.set(normPath, cached);
+        }
+        return cached;
+      };
+      const addScene = (map, key, start, end, topicIdx) => {
+        let list = map.get(key);
+        if (!list) { map.set(key, [start, end, topicIdx]); return; }
+        for (let i = 0; i < list.length; i += 3) {
+          if (list[i] !== start || list[i + 1] !== end) continue;
+          const existing = list[i + 2];
+          if (typeof existing === 'number') {
+            if (existing !== topicIdx) list[i + 2] = [existing, topicIdx];
+          } else if (!existing.includes(topicIdx)) existing.push(topicIdx);
+          return;
+        }
+        list.push(start, end, topicIdx);
+      };
+      for (const entry of data.entries) {
+        const topicIdx = topics.length;
+        topics.push({ id: entry.id, name: entry.name });
+        const ref = references.get(entry)?.matches;
+        const matches = ref && Object.getOwnPropertyDescriptor(entry, 'matches')?.get
+          ? checkAsset('matches', decodeAsset(ref, fs.readFileSync(assetPath(ref))))
+          : (entry.matches || []);
+        for (const match of matches) {
+          const start = match.original_start_frame ?? match.start_frame;
+          const end = match.original_end_frame ?? match.end_frame;
+          const hashed = hashPath(normalize(match.video_path));
+          if (match.eagleItemId) {
+            addScene(byId, match.eagleItemId, start, end, topicIdx);
+            const existing = pathToIds.get(hashed);
+            if (existing === undefined) pathToIds.set(hashed, match.eagleItemId);
+            else if (typeof existing === 'string') {
+              if (existing !== match.eagleItemId) pathToIds.set(hashed, [existing, match.eagleItemId]);
+            } else if (!existing.includes(match.eagleItemId)) existing.push(match.eagleItemId);
+          } else {
+            addScene(legacyByPath, hashed, start, end, topicIdx);
+          }
+        }
+      }
+      const latest = read();
+      if (signatureOf(latest.entries) !== signature) throw new Error('主题在读取期间发生变化，请刷新后重试');
+      const flatten = (map) => {
+        const out = [];
+        for (const [key, value] of map) out.push(key, value);
+        return out;
+      };
+      return {
+        signature,
+        topics,
+        byId: flatten(byId),
+        pathToIds: flatten(pathToIds),
+        legacyByPath: flatten(legacyByPath),
+        warnings: listingWarnings(latest),
+      };
+    }
+
+    function runArchiveWorker(action, text, options = {}) {
       return new Promise((resolve, reject) => {
         let worker;
         let timer;
         let settled = false;
         const timers = require('timers');
+        const signal = options.signal;
+        const onAbort = () => {
+          finish(Object.assign(new Error('主题归属读取已被新的刷新取代'), { name: 'AbortError' }));
+          worker?.terminate().catch(() => {});
+        };
         const finish = (error, value) => {
           if (settled) return;
           settled = true;
           if (timer) timers.clearTimeout(timer);
+          signal?.removeEventListener?.('abort', onAbort);
           if (error) reject(error); else resolve(value);
         };
         const interrupted = (reason) => {
           const error = new Error(action === 'import'
             ? `${reason}，写入结果尚未知；请检查仓库后再决定是否重试`
-            : `${reason}，仓库包未生成，请重试`);
+            : `${reason}，请重试`);
           error.code = 'WORKER_INTERRUPTED';
           return error;
         };
         try {
-          const filename = path.join(root, 'js', 'archiveWorker.js');
-          if (!fs.existsSync(filename)) throw new Error('当前安装缺少仓库后台处理程序，请更新插件后重试');
-          let Worker;
-          try { ({ Worker } = require('worker_threads')); }
-          catch { throw new Error('当前环境不支持仓库后台处理，请升级 Eagle 后重试'); }
+          if (signal?.aborted) { onAbort(); return; }
           const timeoutMs = options.timeoutMs ?? 120000;
           if (!Number.isInteger(timeoutMs) || timeoutMs < 1) throw new Error('后台操作超时设置无效');
           const expectedFingerprint = action === 'import' ? read()._fingerprint : undefined;
-          worker = new Worker(filename, { workerData: { root, library, action, text,
-            options: { allowLibraryMove: options.allowLibraryMove === true, expectedFingerprint } } });
+          worker = startArchiveWorker({ root, library, action, text,
+            options: { allowLibraryMove: options.allowLibraryMove === true, expectedFingerprint } });
+          signal?.addEventListener?.('abort', onAbort, { once: true });
           worker.once('message', (message) => {
             const validValue = action === 'export' ? typeof message?.value === 'string' && message.value.length > 0
-              : Number.isSafeInteger(message?.value) && message.value >= 0;
+              : action === 'import' ? Number.isSafeInteger(message?.value) && message.value >= 0
+              : action === 'membership' ? message?.value && typeof message.value === 'object'
+                && typeof message.value.signature === 'string' && Array.isArray(message.value.topics)
+              : Array.isArray(message?.value);
             if (message?.ok === true && validValue) finish(null, message.value);
             else if (message?.ok === false && typeof message.error === 'string') finish(new Error(message.error));
             else {
@@ -1262,8 +1833,8 @@ const ArchiveStore = (() => {
               worker.terminate().catch(() => {});
             }
           });
-          worker.once('error', () => finish(interrupted('仓库后台线程异常退出')));
-          worker.once('exit', () => finish(interrupted('仓库后台线程未返回结果')));
+          worker.once('error', () => finish(interrupted('仓库后台程序异常退出')));
+          worker.once('exit', () => finish(interrupted('仓库后台程序未返回结果')));
           timer = timers.setTimeout(() => {
             finish(interrupted('仓库后台处理超时'));
             // A terminated import may have reached the atomic commit. Do not
@@ -1274,10 +1845,115 @@ const ArchiveStore = (() => {
       });
     }
 
-    const exportBundleAsync = (options) => runBundleWorker('export', undefined, options);
-    const importBundleAsync = (text, options) => runBundleWorker('import', text, options);
+    const exportBundleAsync = (options) => runArchiveWorker('export', undefined, options);
+    const importBundleAsync = (text, options) => runArchiveWorker('import', text, options);
 
-    return { list, add, copyEntry, replace, remove, removeEntries, pruneMissingVideos, previewMissingVideos, removeMatches, restoreMatches, addMatches, undoMatches, setReviewed, setFavorite, category, setCategory, setCategories, setCover, restore, backups, restoreBackup, entryHistory, readEntryBackup, restoreEntryBackup, exportBundle, importBundle, exportBundleAsync, importBundleAsync, setRetention, hydrateEntry, recoverLock };
+    const backupsAsync = () => runArchiveWorker('backups');
+    const entryHistoryAsync = (id) => runArchiveWorker('history', id);
+    const membershipIndexAsync = (options) => runArchiveWorker('membership', undefined, options);
+
+    function createBatch(pathMap) {
+      const worker = startArchiveWorker({ root, library, action: 'batch' });
+      let pending;
+      let failure;
+      const reject = (error) => {
+        failure = error;
+        pending?.reject(error);
+        pending = null;
+      };
+      worker.on('message', (message) => {
+        if (!pending) {
+          if (!message.ok) reject(new Error(message.error));
+          return;
+        }
+        const request = pending;
+        pending = null;
+        if (message.ok) request.resolve(message.value);
+        else request.reject(Object.assign(new Error(message.error), { name: message.name || 'Error' }));
+      });
+      worker.on('error', reject);
+      worker.on('exit', () => reject(new Error('仓库后台程序已退出，请检查写入结果')));
+      const send = (action, ...args) => new Promise((resolve, rejectRequest) => {
+        if (failure) { rejectRequest(failure); return; }
+        if (pending) { rejectRequest(new Error('仓库后台操作正在进行')); return; }
+        pending = { resolve, reject: rejectRequest };
+        try { worker.postMessage({ action, args }); }
+        catch (error) { pending = null; rejectRequest(error); }
+      });
+      const version = ({ id, updatedAt, revision }) => ({ id, updatedAt, revision });
+      // Avoid handing large request bodies or path tables to the renderer's
+      // native IPC/string encoder as a single allocation.
+      function* jsonParts(value) {
+        if (Array.isArray(value)) {
+          yield '[';
+          for (const [index, part] of value.entries()) {
+            if (index) yield ',';
+            yield* jsonParts(part);
+          }
+          yield ']';
+        } else if (value && typeof value === 'object') {
+          yield '{';
+          let first = true;
+          for (const [key, part] of Object.entries(value)) {
+            if (part === undefined) continue;
+            yield (first ? '' : ',') + JSON.stringify(key) + ':';
+            yield* jsonParts(part);
+            first = false;
+          }
+          yield '}';
+        } else yield JSON.stringify(value) ?? 'null';
+      }
+      const writeRequest = async (data) => {
+        const file = await fs.promises.open(await send('prepareRequest'), 'w');
+        const write = async (value) => {
+          const result = await file.write(value, null, 'utf8');
+          if (result.bytesWritten !== require('buffer').Buffer.byteLength(value)) throw new Error('仓库临时请求写入不完整');
+        };
+        try {
+          let buffer = '';
+          for (const part of jsonParts(data)) {
+            for (let start = 0; start < part.length;) {
+              let end = Math.min(start + 16384, part.length);
+              if (end < part.length && /[\uD800-\uDBFF]/.test(part[end - 1])) end--;
+              buffer += part.slice(start, end);
+              start = end;
+              if (buffer.length >= 16384) {
+                await write(buffer);
+                buffer = '';
+              }
+            }
+          }
+          if (buffer) await write(buffer);
+        } finally { await file.close(); }
+      };
+      const initialize = async () => {
+        await writeRequest(Array.from(pathMap, ([path, item]) => [path, item.id]));
+        await send('loadPathIds');
+      };
+      const request = async (url, body, timeout, signal) => {
+        if (signal?.aborted) throw Object.assign(new Error('已取消更新'), { name: 'AbortError' });
+        await writeRequest(body);
+        if (signal?.aborted) throw Object.assign(new Error('已取消更新'), { name: 'AbortError' });
+        const cancel = () => worker.postMessage({ action: 'cancelRequest' });
+        signal?.addEventListener('abort', cancel, { once: true });
+        try { return await send('requestUpdate', url, timeout); }
+        finally { signal?.removeEventListener('abort', cancel); }
+      };
+      return {
+        initialize, request,
+        loadRecipe: (entry) => send('loadRecipe', version(entry)),
+        setCompact: (tables, scopes) => send('setCompact', tables,
+          (scopes || []).map((scope) => scope == null ? null : Array.from(scope))),
+        setCompactFile: () => send('setCompactFile'),
+        review: (entry, recipe, matches) => send('review', version(entry), recipe, matches),
+        reviewCompact: (entry, recipe, result, scopeIndex) => send('reviewCompact', version(entry), recipe, result, scopeIndex),
+        reviewFile: (entry, recipe) => send('reviewFile', version(entry), recipe),
+        countNewMatches: (entry, matches) => send('countNewMatches', version(entry), matches),
+        replaceBatch: (ids) => send('replaceBatch', ids), close: () => send('close'),
+      };
+    }
+
+    return { list, listAsync, backupsAsync, entryHistoryAsync, membershipIndex, membershipIndexAsync, add, copyEntry, replace, batchSession, createBatch, remove, removeEntries, pruneMissingVideos, previewMissingVideos, removeMatches, restoreMatches, addMatches, undoMatches, setReviewed, setFavorite, category, setCategory, setCategories, setCover, restore, backups, restoreBackup, entryHistory, readEntryBackup, restoreEntryBackup, exportBundle, importBundle, exportBundleAsync, importBundleAsync, setRetention, hydrateEntry, readCoverMatchAsync, recoverLock };
   }
   return { open, sceneKey, sceneLookup, updatedEntry, entryChanges, categoryTree, reconcileVideoReferences };
 })();

@@ -39,6 +39,10 @@ const Api = (() => {
   }
 
   function post(path, body, timeoutMs = DEFAULT_TIMEOUT_MS, requestOptions = {}) {
+    if (requestOptions.archiveRequest) {
+      return requestOptions.archiveRequest(`${Config.baseUrl()}${path}`, body,
+        requestOptions.timeoutMs ?? timeoutMs, requestOptions.signal);
+    }
     return fetchJson(`${Config.baseUrl()}${path}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json; charset=utf-8', ...requestOptions.headers },
@@ -76,7 +80,7 @@ const Api = (() => {
 
   async function listIndexJobs(libraryId) {
     const library = libraryId ? `&library_id=${encodeURIComponent(libraryId)}` : '';
-    // 服务刚启动时首次读取需要从磁盘载入完整历史。
+    // 兼容仍在首次请求时读取旧历史的服务。
     const r = await fetchJson(`${Config.baseUrl()}/api/v1/index/jobs?summary=1${library}`, {}, 30000);
     if (!r.ok) throw new Error(r.data?.error || '任务列表读取失败');
     return r.data?.jobs || [];
@@ -93,8 +97,21 @@ const Api = (() => {
     return (r.data && r.data.models) || [];
   }
 
-  async function startIndex(videoPaths, indexName, modelName, rebuild = false, pruneMissing = false, metadata = {}) {
-    const cfg = Config.get();
+  async function listModelCatalog() {
+    const r = await fetchJson(`${Config.baseUrl()}/api/v1/models/catalog`);
+    if (!r.ok || r.data?.success !== true) throw new Error(r.data?.error || '模型清单读取失败（请重启搜索服务以加载新版接口）');
+    return r.data.models || [];
+  }
+
+  function downloadModel(key, mirror = true) {
+    return post('/api/v1/models/download', { key, mirror: !!mirror });
+  }
+
+  function deleteModel(key) {
+    return post('/api/v1/models/delete', { key, confirm: true });
+  }
+
+  async function startIndex(videoPaths, indexName, modelName, rebuild = false, pruneMissing = false, metadata = {}, cfg = Config.get(), canSubmit) {
     const transnet = cfg.indexShotDetection === 'transnetv2';
     if (pruneMissing || transnet || ['dinov3_cses', 'content_adaptive'].includes(cfg.indexFrameSelection)) {
       try {
@@ -112,6 +129,7 @@ const Api = (() => {
         throw error;
       }
     }
+    if (canSubmit && !canSubmit()) throw Object.assign(new Error('自动索引已暂停'), { indexNotSubmitted: true });
     return post('/api/v1/index', {
       library_id: metadata.library_id,
       library_path: metadata.library_path,
@@ -126,6 +144,7 @@ const Api = (() => {
         sample_interval: cfg.indexSampleInterval,
         output_resolution: String(cfg.indexResolution),
         min_scene_length: cfg.indexMinSceneLen,
+        ...(metadata.motionPaths?.length ? {capture_motion_paths:metadata.motionPaths} : {}),
         batch_size: cfg.indexBatchSize,
         cosine_similarity_threshold: cfg.indexSceneThreshold,
         localmax_order: cfg.indexLocalmaxOrder,
@@ -135,11 +154,14 @@ const Api = (() => {
         ...(transnet ? { shot_detection: 'transnetv2' } : {}),
         use_fp16: !!cfg.indexFp16,
       },
-    }, 10000);
+    }, 30000);
   }
 
-  async function indexStatus(jobId) {
-    const path = jobId ? `/api/v1/index/jobs/${encodeURIComponent(jobId)}` : '/api/v1/index/status';
+  async function indexStatus(jobId, { summary = false, resultsLimit } = {}) {
+    const query = summary ? '?summary=1' : resultsLimit ? `?results_limit=${encodeURIComponent(resultsLimit)}` : '';
+    const path = jobId
+      ? `/api/v1/index/jobs/${encodeURIComponent(jobId)}${query}`
+      : '/api/v1/index/status';
     const r = await fetchJson(`${Config.baseUrl()}${path}`, {}, 5000);
     if (!r.ok) { const error = new Error(r.data?.error || '任务状态读取失败'); error.status = r.status; throw error; }
     return r.data;
@@ -151,7 +173,7 @@ const Api = (() => {
 
   async function retryIndex(jobId, idempotencyKey) {
     const r = await post(`/api/v1/index/jobs/${encodeURIComponent(jobId)}/retry`, { idempotency_key: idempotencyKey }, 10000);
-    if (!r.ok || !r.data?.job_id) throw new Error(r.data?.error || '重试任务提交失败');
+    if (!r.ok || !r.data?.job_id) throw Object.assign(new Error(r.data?.error || '重试任务提交失败'), { status: r.status });
     return r.data;
   }
 
@@ -159,9 +181,9 @@ const Api = (() => {
    * 视觉检索。payload 查询源三选一：
    *   { image_base64 } | { image_path } | { video_path, start_frame?, end_frame? }
    */
-  function withSearchScope(body, allowedVideoPaths) {
-    if (allowedVideoPaths == null) return body;
-    return { ...body, allowed_video_paths: Array.from(allowedVideoPaths) };
+  function withSearchScope(body, allowedVideoPaths, options = {}) {
+    return { ...body, include_file_copies: options.includeFileCopies !== false,
+      ...(allowedVideoPaths == null ? {} : { allowed_video_paths: Array.from(allowedVideoPaths) }) };
   }
 
   async function searchVisual(payload, indices, threshold, allowedVideoPaths = null, cfg = Config.get(), requestOptions = {}) {
@@ -173,7 +195,7 @@ const Api = (() => {
       ...payload,
       indices,
       threshold,
-      top_k: 100,
+      top_k: payload.composition ? 300 : 100,
       exclude_self: true,
       relative_margin: cfg.visualMargin,
       scene_aggregation: cfg.visualAgg || 'mean',
@@ -217,11 +239,34 @@ const Api = (() => {
       ai_mode: cfg.aiMode || 'balanced',
       use_jev_rerank: enabled, jev_rerank_top_k: cfg.jevRerankTopK ?? 30,
       jev_rerank_threshold: cfg.jevRerankThreshold ?? 0.6, use_aesthetic_score: enabled && !!cfg.useAestheticScore,
+      ...(requestOptions.omitResultGroups ? { omit_result_groups: true } : {}),
       // 用户在搜索前确认/编辑过的 AI 计划；后端校验后直接复用，不再调用 AI。
       ...(cfg.aiEnhance && requestOptions.aiPlan ? { precomputed_plan: requestOptions.aiPlan } : {}),
-    }, allowedVideoPaths);
+    }, allowedVideoPaths, requestOptions);
     return enabled ? jevPost('/api/v1/search', body, 'jev_rerank', requestOptions)
       : post('/api/v1/search', body, DEFAULT_TIMEOUT_MS, requestOptions);
+  }
+
+  async function searchBatch(indices, items, { signal, archiveRequest } = {}) {
+    const batchId = require('crypto').randomUUID();
+    const scopes = [];
+    const scopeIndices = new Map();
+    const requests = items.map(({ allowed_video_paths: paths, ...item }) => {
+      if (paths == null) return item;
+      if (!scopeIndices.has(paths)) {
+        scopeIndices.set(paths, scopes.length);
+        scopes.push([...paths]);
+      }
+      return { ...item, scope_index: scopeIndices.get(paths) };
+    });
+    const cancel = () => { void post(`/api/v1/search_batch/${batchId}/cancel`, {}, 5000).catch(() => {}); };
+    signal?.addEventListener('abort', cancel, { once: true });
+    try {
+      return await post('/api/v1/search_batch', { indices, items: requests, scopes, compact: true, batch_id: batchId,
+        start_frame_offset: -2, end_frame_offset: 2 }, DEFAULT_TIMEOUT_MS, { signal, archiveRequest });
+    } finally {
+      signal?.removeEventListener('abort', cancel);
+    }
   }
 
   /* AI 查询计划预览：只调用改写，不扫描索引。返回 { mode, queries:[{id,text,lang,source,reason,weight}], warnings } */
@@ -241,6 +286,23 @@ const Api = (() => {
 
   function shutdown() {
     return post('/api/v1/shutdown', {}, 5000, { headers: Service.controlHeaders() });
+  }
+
+  function lifecycleAttach(payload = {}) {
+    return post('/api/v1/lifecycle/attach', payload, 3000, { headers: Service.controlHeaders() });
+  }
+
+  function lifecycleDetach(payload = {}, { keepalive = false } = {}) {
+    const headers = Service.controlHeaders();
+    if (keepalive && typeof fetch === 'function') {
+      return fetch(`${Config.baseUrl()}/api/v1/lifecycle/detach`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=utf-8', ...headers },
+        body: JSON.stringify(payload),
+        keepalive: true,
+      }).catch(() => null);
+    }
+    return post('/api/v1/lifecycle/detach', payload, 3000, { headers });
   }
 
   function describeFrame(payload, requestOptions = {}) {
@@ -265,7 +327,7 @@ const Api = (() => {
       scene_aggregation: cfg.visualAgg || 'mean',
       centered: !!cfg.visualCentered,
       query_frames: cfg.visualSceneFrames,
-      top_k: 100,
+      top_k: payload.composition ? 300 : 100,
       exclude_self: true,
       start_frame_offset: -2,
       end_frame_offset: 2,
@@ -288,6 +350,8 @@ const Api = (() => {
 
   /* 正负样本反馈：positives/negatives 为 [{video_path, start_frame(原始起始帧)}] */
   function searchFeedback(examples, indices, allowedVideoPaths = null, cfg = Config.get(), requestOptions = {}) {
+    const rawTopK = Number(requestOptions.topK);
+    const topK = Number.isInteger(rawTopK) && rawTopK >= 1 ? Math.min(1000, rawTopK) : 200;
     return post('/api/v1/search_feedback', withSearchScope({
       positives: examples.positives,
       negatives: examples.negatives || [],
@@ -296,8 +360,8 @@ const Api = (() => {
       threshold: 0,
       relative_margin: cfg.visualMargin,
       scene_aggregation: cfg.visualAgg || 'mean',
-      top_k: 200,
-    }, allowedVideoPaths), DEFAULT_TIMEOUT_MS, requestOptions);
+      top_k: topK,
+    }, allowedVideoPaths, requestOptions), DEFAULT_TIMEOUT_MS, requestOptions);
   }
 
   /* 时序组合查询：steps 为 2～4 个文本，按原始帧顺序在同一视频内串联。 */
@@ -352,8 +416,12 @@ const Api = (() => {
   }
 
   return {
-    health, healthInfo, resolveLibrary, associateLibrary, listIndexJobs, listIndexes, listModels, startIndex, indexStatus, cancelIndex, retryIndex,
-    search, scoreAesthetics, aiSearchPlan, searchVisual, searchHybrid, describeFrame, analyzeShot, shutdown,
+    health, healthInfo, resolveLibrary, associateLibrary, listIndexJobs, listIndexes, listModels, listModelCatalog, downloadModel, deleteModel, startIndex, indexStatus, cancelIndex, retryIndex,
+    motion: (clips, analyze = false) => post('/api/v1/clip_motion', { clips, analyze }, LONG_TIMEOUT_MS),
+    composition: (reference, candidates, signal) => post('/api/v1/composition', {reference, candidates}, DEFAULT_TIMEOUT_MS, {signal}),
+    sceneRows: (index, paths) => post('/api/v1/index/selected-scenes', { index, paths }),
+    search, searchBatch, scoreAesthetics, aiSearchPlan, searchVisual, searchHybrid, describeFrame, analyzeShot, shutdown,
+    lifecycleAttach, lifecycleDetach,
     dedupScan, indexCoverage, indexContents, previewUrl,
     indexStats, trashIndex, searchFeedback, searchSequence,
   };

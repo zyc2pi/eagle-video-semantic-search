@@ -17,6 +17,7 @@ class Element {
   addEventListener(type, listener) { this.events[type] = listener; }
   setAttribute(key, value) { this.attributes[key] = value; }
   focus() {}
+  select() {}
   showModal() { this.open = true; }
   close() { this.open = false; this.events.close?.(); }
   fire(type, more = {}) { return this.events[type]?.({ target: this, preventDefault() {}, stopPropagation() {}, ...more }); }
@@ -39,6 +40,7 @@ let additions;
 const undoToken = {};
 const archive = {
   list: () => ({ entries: clone(targets), categories: [{ id: 'cat', name: '偏好分类' }] }),
+  listAsync() { return Promise.resolve(this.list()); },
   hydrateEntry: async (entry) => entry,
   addMatches: (id, items) => {
     if (writeFail) throw new Error('write failed');
@@ -63,14 +65,20 @@ const context = {
 const source = fs.readFileSync(path.join(__dirname, '../js/manualAdd.js'), 'utf8')
   .replace('  return { init, editScores, openFor };', '  this.inspectSession = () => session;\n  return { init, editScores, openFor };');
 vm.runInNewContext(source + '\nthis.Manual = ManualAdd;', context);
-context.Manual.init({ checkIdle() {}, validateSource() {}, toast() {}, onCommitted(entry, token, metadata) {
+context.Manual.init({ navigation: () => 0, checkIdle() {}, validateSource() {}, toast() {}, onCommitted(entry, token, metadata) {
   events.push('commit-hook'); assert.strictEqual(token, undoToken); assert.strictEqual(metadata.undoBytes, 123);
   assert.strictEqual(metadata.beforeRevision, 2); assert.strictEqual(metadata.library, 'library');
   assert.strictEqual(entry.revision, 3);
 } });
 
 async function main() {
-  $('btn-topic-add').fire('click');
+  const initial = selected;
+  const opening = $('btn-topic-add').fire('click');
+  selected = [match(999)];
+  await opening;
+  assert(!context.inspectSession(), '清单读取期间改选后不能打开旧收录面板');
+  selected = initial;
+  await $('btn-topic-add').fire('click');
   assert.strictEqual($('manual-add-only-empty').checked, true);
   assert.strictEqual($('manual-add-target').children[1].value, 'star', '星标目标优先');
   assert($('manual-add-target').children[1].textContent.includes('★ 同名 · 偏好分类'), '同名目标可通过分类辨认');
@@ -104,7 +112,7 @@ async function main() {
   assert.strictEqual(additions.length, 125); assert.strictEqual($('manual-add-dialog').open, false);
 
   selected = [match(2)];
-  $('btn-topic-add').fire('click');
+  await $('btn-topic-add').fire('click');
   await new Promise(setImmediate);
   assert.strictEqual($('manual-add-target').value, 'star', '成功收录后按库记住目标');
   assert.strictEqual($('manual-add-existing-mode').value, 'keep');
@@ -115,7 +123,7 @@ async function main() {
   assert.strictEqual(additions[0].keepExisting, true);
   assert.strictEqual(additions[0].score, null);
   context.eagle.library.path = 'another-library';
-  $('btn-topic-add').fire('click');
+  await $('btn-topic-add').fire('click');
   assert.notStrictEqual($('manual-add-target').value, 'star', '不同库不沿用最近目标');
   $('manual-add-cancel').fire('click');
   context.eagle.library.path = 'library';
@@ -127,6 +135,9 @@ async function main() {
   assert.strictEqual($('manual-add-score').value, '99.123456', '编辑预填完整人工精度');
   $('manual-add-next-empty').fire('click');
   assert.strictEqual(context.inspectSession().index, 1);
+  await $('manual-add-dialog').fire('keydown', { key: '4', target: $('manual-add-next') });
+  assert.strictEqual(context.inspectSession().scores[1].value, 4);
+  $('manual-add-score').value = ''; $('manual-add-score').fire('input');
   $('manual-add-prev').fire('click');
   assert.strictEqual($('manual-add-score').value, '99.123456', '切换总览与左右导航不丢精度');
   $('manual-add-bulk-score').value = '8.8'; $('manual-add-bulk-apply').fire('click');

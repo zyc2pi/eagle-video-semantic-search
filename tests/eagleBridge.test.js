@@ -106,18 +106,28 @@ async function run() {
     folder: { create: async ({ name }) => { createdNames.push(name); return { id: 'new-folder' }; } },
   };
   const actions = loadBridge(eagle);
+  const folderTree = [{ id: '原文件夹', name: '原文件夹' }];
+  eagle.library.info = async () => ({ folders: folderTree.slice() });
   await actions.refreshPathMap();
+  assert.deepStrictEqual(Array.from(await actions.itemFolders('a'), (f) => f.id), ['原文件夹']);
   const targets = actions.selectionTargets([
     { video_path: 'd:/a.mp4' }, { video_path: 'D:/a.mp4' }, { video_path: 'D:/missing.mp4' },
   ]);
   assert.deepStrictEqual(Array.from(targets.ids), ['a']);
   assert.strictEqual(targets.missing, 1);
+  assert.strictEqual(actions.selectionTargets([{ video_path: 'D:/a.mp4', eagleItemId: 'old' }]).missing, 1);
   let outcome = await actions.organizeItems(['a', 'a'], 'tag', ' 新标签 ', eagle.library.path);
   assert.strictEqual(outcome.success, 1);
   assert.deepStrictEqual(Array.from(items[0].tags), ['原标签', '新标签']);
   await actions.organizeItems(['a'], 'tag', '新标签', eagle.library.path);
   assert.deepStrictEqual(savedIds, ['a'], '重复标签不重复保存');
   items[1].fail = true;
+  const createFolder = eagle.folder.create;
+  eagle.folder.create = async (options) => {
+    const folder = await createFolder(options);
+    folderTree.push({ ...folder, name: options.name });
+    return folder;
+  };
   outcome = await actions.organizeItems(['a', 'b', 'deleted'], 'folder', '新文件夹', eagle.library.path);
   assert.strictEqual(outcome.success, 1);
   assert.strictEqual(outcome.failed, 1);
@@ -125,6 +135,8 @@ async function run() {
   assert.deepStrictEqual(Array.from(items[0].folders), ['原文件夹', 'new-folder']);
   assert.deepStrictEqual(Array.from(items[1].folders), ['原文件夹']);
   assert.deepStrictEqual(createdNames, ['新文件夹']);
+  assert.deepStrictEqual(Array.from(await actions.itemFolders('a'), (f) => f.name), ['原文件夹', '新文件夹']);
+  assert.strictEqual(actions.itemForPath('D:/b.mp4').id, 'b', '整理其他文件夹后继续识别原搜索结果');
   assert.strictEqual(outcome.items.find((item) => item.id === 'b').status, 'failed');
   items[1].fail = false;
   items[1].folders.push('期间手动添加');
@@ -146,6 +158,8 @@ async function run() {
   assert.deepStrictEqual(Array.from(items[0].folders), ['原文件夹', 'new-folder']);
 
   const bridge = loadBridge(createEagleMock());
+  assert.strictEqual(bridge.fileUrlForPath('\\\\nas\\video\\a #%.mp4'), 'file://nas/video/a%20%23%25.mp4');
+  assert.strictEqual(bridge.fileUrlForPath('D:/video/a #%.mp4'), 'file://localhost/D:/video/a%20%23%25.mp4');
 
   const videos = await bridge.collectFolderVideos();
   assert.deepStrictEqual(
@@ -187,7 +201,7 @@ async function run() {
   );
   assert.deepStrictEqual(
     { ...coverage },
-    { indexed: 1, skipped: 1, failed: 1, missing: 1, stale: 1 },
+    { indexed: 1, skipped: 1, failed: 1, missing: 1, offline: 0, stale: 1 },
     '无有效场景的素材应计为已处理跳过，而不是反复计入未索引',
   );
 
@@ -201,6 +215,16 @@ async function run() {
     '4 个新视频未索引',
     '检测到新素材时只提示真正未索引的数量',
   );
+  const checked = [];
+  const withOffline = bridge.summarizeIndexCoverage(
+    ['indexed', 'skipped', 'failed', 'processed', 'new', 'offline'].map((filePath) => ({ filePath })),
+    [{ indexedPaths: ['indexed'], skippedPaths: ['skipped'], failedPaths: ['failed'], processedPaths: ['processed'] }],
+    { fileExists: (filePath) => { checked.push(filePath); return filePath === 'new'; } },
+  );
+  assert.deepStrictEqual(checked, ['new', 'offline']);
+  assert.deepStrictEqual({ ...withOffline }, { indexed: 1, skipped: 1, failed: 1, missing: 1, offline: 1, stale: 0 });
+  assert.strictEqual(bridge.indexHintText(withOffline), '1 个新视频未索引（另有 1 个源文件缺失）');
+  assert.strictEqual(bridge.indexHintText({ missing: 0, offline: 4 }), '4 个素材源文件缺失');
   assert.deepStrictEqual(
     { ...bridge.indexOutcomeDelta(
       { skipped: 623, failed: 2 },

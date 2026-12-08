@@ -34,12 +34,10 @@ function fixture(lazy = true, observerAvailable = true, network = false, limits 
   if (observerAvailable) context.IntersectionObserver = Observer;
   vm.createContext(context);
   if (lazy) vm.runInContext(fs.readFileSync(path.join(__dirname, '../js/dom.js'), 'utf8'), context);
-  vm.runInContext(fs.readFileSync(path.join(__dirname, '../js/previewPlayer.js'), 'utf8'), context);
-  const source = fs.readFileSync(path.join(__dirname, '../js/search.js'), 'utf8')
+  const source = fs.readFileSync(path.join(__dirname, '../js/thumbLoader.js'), 'utf8')
     .replace('let maxEntries = 5000;', `let maxEntries = ${limits.entries || 5000};`)
-    .replace('let maxBytes = 128 * 1024 * 1024;', `let maxBytes = ${limits.bytes || 128 * 1024 * 1024};`)
-    .replace('  return {\n    bindDom,', '  this.loader = ThumbLoader;\n  return {\n    bindDom,');
-  vm.runInContext(source, context);
+    .replace('let maxBytes = 128 * 1024 * 1024;', `let maxBytes = ${limits.bytes || 128 * 1024 * 1024};`);
+  vm.runInContext(source + "\nthis.loader = ThumbLoader;", context);
   const enter = (images) => observers[0]?.callback(images.map((target) => ({ target, isIntersecting: true })));
   const respond = async (request, data = 'data:image/jpeg;base64,original') => {
     request.resolve({ ok: true, blob: async () => ({ type: 'image/jpeg', data }) });

@@ -30,7 +30,7 @@ async function main() {
     require, console: { ...console, error() {} }, SearchCache, clearTimeout: () => { scheduled = null; },
     setTimeout: (callback, ms) => { scheduled = { callback, ms }; return 1; },
     Config: { get: () => ({ scopeMode: 'all', scopeLibrary: library.path, scopeFolderIds: [], scopeExcludeFolderIds: [], modelName: 'model' }) },
-    Search: { isBusy: () => false },
+    Search: { isBusy: () => false, hasInspirationScope: () => false },
     document: { addEventListener() {}, getElementById: node, querySelectorAll: () => [], body: new Element(), createElement: tag => new Element(tag), createTextNode: text => ({ textContent: text }) },
     window: { addEventListener() {} },
     eagle: { library: { path: library.path }, onPluginCreate() {}, onPluginShow() {}, onPluginRun() {}, onPluginHide() {}, onPluginBeforeExit() {}, onThemeChanged() {}, onLibraryChanged() {} },
@@ -51,7 +51,7 @@ async function main() {
   };
   vm.createContext(context);
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../js/indexer.js'), 'utf8') + '\nthis.Indexer = Indexer;', context);
-  for (const name of ['dom', 'libraryTools']) {
+  for (const name of ['dom', 'libraryTools', 'scopeController']) {
     vm.runInContext(fs.readFileSync(path.join(__dirname, `../js/${name}.js`), 'utf8'), context);
   }
   const plugin = fs.readFileSync(path.join(__dirname, '../js/plugin.js'), 'utf8');
@@ -90,6 +90,17 @@ async function main() {
   await context.Indexer.retry('failed-job', 'missing-key', { onTerminal: result => terminalStates.push(result.state) });
   await scheduled.callback();
   assert.deepStrictEqual(terminalStates, ['done', 'cancelled', 'interrupted', 'error', 'unknown'], '所有可能部分写入的终态统一通知');
+
+  context.Api.retryIndex = async () => { throw new Error('响应超时'); };
+  await assert.rejects(() => context.Indexer.retry('failed-job', 'original-key'), /超时/);
+  assert(context.Indexer.hasPendingJob());
+  context.Api.retryIndex = async (_id, key) => {
+    assert.strictEqual(key, 'original-key', '重新打开任务历史后仍使用首次重试的幂等键');
+    return { job_id: 'retry-job' };
+  };
+  await context.Indexer.retry('failed-job', 'new-dialog-key');
+  await scheduled.callback();
+  assert(!context.Indexer.hasPendingJob());
 
   SearchCache.set({ query: 'old service' }, [{ id: 1 }]);
   context.hooks.setServiceStatus('starting', 'service changed');

@@ -177,5 +177,17 @@ const ThumbDiskCache = (() => {
     }
   }
 
-  return { init, configure, read, write, prune, stats: () => ({ entries: entries.size, bytes: totalBytes }) };
+  function frameCatalog() {
+    const byVideo = new Map();
+    for (const key of entries.keys()) {
+      const split = key.lastIndexOf('|');
+      const video = key.slice(0, split), frame = Number(key.slice(split + 1));
+      if (!byVideo.has(video)) byVideo.set(video, []);
+      byVideo.get(video).push(frame);
+    }
+    for (const frames of byVideo.values()) frames.sort((a, b) => a - b);
+    return byVideo;
+  }
+
+  return { init, configure, read, write, prune, frameCatalog, stats: () => ({ entries: entries.size, bytes: totalBytes }) };
 })();

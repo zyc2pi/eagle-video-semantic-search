@@ -51,9 +51,12 @@ const EvalRecorder = (() => {
     fs.renameSync(temporary, file);
   }
 
-  function variantOf(recipe) {
+  function variantOf(recipe, jevModel) {
     const config = recipe.config || {};
-    return [config.modelName, recipe.kind, config.aiEnhance ? `ai-${config.aiMode || 'balanced'}${config.aiExpand ? '+expand' : ''}` : 'no-ai']
+    const rerank = recipe.kind === 'text' && (config.jevRerank ?? config.miniRerank)
+      ? [jevModel || 'VideoJev', 'Top' + (config.jevRerankTopK ?? 30), '通过概率' + (config.jevRerankThreshold ?? 0.6),
+        config.useAestheticScore ? '含美学分' : ''].filter(Boolean).join(' · ') : null;
+    return [config.modelName, recipe.kind, config.aiEnhance ? `ai-${config.aiMode || 'balanced'}${config.aiExpand ? '+expand' : ''}` : 'no-ai', rerank]
       .filter(Boolean).join(' / ');
   }
 
@@ -68,7 +71,8 @@ const EvalRecorder = (() => {
         .filter(([, value]) => Number.isFinite(value) && value >= 0));
       data.cases.push({
         id: caseId, kind: recipe.kind, query: recipe.query, tags: [recipe.kind],
-        variant: variantOf(recipe), cachePhase: fromCache ? 'cache' : 'service',
+        variant: variantOf(recipe, event.detail.jevModel), config: recipe.config || {}, jevModel: event.detail.jevModel,
+        cachePhase: fromCache ? 'cache' : 'service',
         library: recipe.library, recordedAt: new Date().toISOString(),
         results: uniqueResults(Search.getAllMatches()),
         latencyMs: Math.round(latencyMs * 10) / 10,

@@ -9,14 +9,28 @@ const Dom = (() => {
     ));
   }
 
-  function toast(message, isError = false, ms = 3500) {
+  /* 同一时刻只保留一条提示；错误默认多停留一会儿。悬停暂停计时，点击立即关闭，到时淡出后移除。 */
+  function toast(message, isError = false, ms = isError ? 5000 : 3500) {
     document.querySelectorAll('.toast').forEach((t) => t.remove());
     const t = document.createElement('div');
     t.className = 'toast' + (isError ? ' error' : '');
     t.setAttribute('role', isError ? 'alert' : 'status');
+    t.title = '点击关闭';
     t.textContent = message;
     document.body.appendChild(t);
-    setTimeout(() => t.remove(), ms);
+    let timer = 0;
+    const dismiss = () => {
+      clearTimeout(timer);
+      if (!t.isConnected || t.classList.contains('leaving')) return;
+      t.classList.add('leaving');
+      setTimeout(() => t.remove(), 200);
+    };
+    const schedule = (delay) => { clearTimeout(timer); timer = setTimeout(dismiss, delay); };
+    // 测试桩等精简节点可能没有事件接口，此时只按时关闭
+    t.addEventListener?.('mouseenter', () => clearTimeout(timer));
+    t.addEventListener?.('mouseleave', () => schedule(1500));
+    t.addEventListener?.('click', dismiss);
+    schedule(ms);
   }
 
   /*
@@ -55,9 +69,16 @@ const Dom = (() => {
           h('button', { type: 'button', className: danger ? 'primary danger' : 'primary', text: confirmText,
             onclick: () => { result = true; dialog.close(); } })));
       dialog.addEventListener('close', () => { dialog.remove(); resolve(result); });
+      /* 点击遮罩取消；弹窗自身带内边距，须按外框判断，避免点到内边距误关 */
+      dialog.addEventListener('click', (event) => {
+        if (event.target !== dialog) return;
+        const r = dialog.getBoundingClientRect();
+        if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) dialog.close();
+      });
       document.body.appendChild(dialog);
       dialog.showModal();
-      dialog.querySelector('.dialog-actions .primary').focus();
+      /* 危险操作默认聚焦「取消」，避免回车误删 */
+      dialog.querySelector(danger ? '.dialog-actions button:not(.primary)' : '.dialog-actions .primary').focus();
     });
   }
 

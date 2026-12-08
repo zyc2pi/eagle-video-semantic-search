@@ -4,7 +4,7 @@ const path = require('path');
 const vm = require('vm');
 const FolderTree = require('../js/folderTree');
 
-const plugin = fs.readFileSync(path.join(__dirname, '..', 'js', 'plugin.js'), 'utf8');
+const plugin = fs.readFileSync(path.join(__dirname, '..', 'js', 'scopeController.js'), 'utf8');
 const start = plugin.indexOf('  async function addSelectedScopeFolders()');
 const end = plugin.indexOf('  async function applyScopeDialog()', start);
 assert(start >= 0 && end > start);
@@ -75,7 +75,7 @@ function setup(getSelected) {
   let folderReads = 0;
   const writes = [];
   const race = {
-    scopeOperation: 0, applyingScope: null, followPolling: false, pluginVisible: true, followedKey: null,
+    scopeOperation: 0, applyingScope: null, followPolling: false, isVisible: () => true, followedKey: null,
     scopeContextGeneration: 0, document: { body: { dataset: {} } }, eagle: { library: { path: 'lib' } },
     Config: { get: () => ({ scopeFollow: true }), setScope: (cfg) => writes.push(cfg) },
     Search: { isBusy: () => false, setScopeFilter() {} }, updateScopeButton() {}, rememberFollowed() {}, saveScopeChoice() {},

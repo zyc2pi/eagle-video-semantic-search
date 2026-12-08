@@ -22,7 +22,11 @@ const SearchCache = (() => {
     if (Array.isArray(value)) {
       const entries = value.map(entry => canonicalize(entry));
       return UNORDERED_FIELDS.has(field)
-        ? entries.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))
+        ? entries.sort((a, b) => {
+          const left = typeof a === 'string' ? a : JSON.stringify(a);
+          const right = typeof b === 'string' ? b : JSON.stringify(b);
+          return left < right ? -1 : left > right ? 1 : 0;
+        })
         : entries;
     }
     if (value && typeof value === 'object') {

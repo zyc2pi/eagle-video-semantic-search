@@ -51,6 +51,7 @@ async function main() {
   jevReady = true;
   await api.search('动画', ['index'], 0, null, { jevRerank: true, useAestheticScore: true });
   assert.strictEqual(requests.at(-1).body.jev_rerank_top_k, 30);
+  assert.strictEqual(requests.at(-1).body.include_file_copies, true);
   assert.strictEqual(requests.at(-1).body.jev_rerank_threshold, 0.6);
   assert.strictEqual(requests.at(-1).body.use_aesthetic_score, true);
   assert(requests.at(-1).body.jev_request_id);
@@ -59,6 +60,14 @@ async function main() {
 
   await api.listIndexJobs('current library');
   assert(requests.at(-1).url.endsWith('/api/v1/index/jobs?summary=1&library_id=current%20library'));
+  await api.indexStatus('job/id', { summary: true });
+  assert(requests.at(-1).url.endsWith('/api/v1/index/jobs/job%2Fid?summary=1'));
+  await api.indexStatus('job/id');
+  assert(requests.at(-1).url.endsWith('/api/v1/index/jobs/job%2Fid'));
+  await api.indexStatus('job/id', { resultsLimit: 500 });
+  assert(requests.at(-1).url.endsWith('/api/v1/index/jobs/job%2Fid?results_limit=500'));
+  await api.indexStatus(undefined, { summary: true });
+  assert(requests.at(-1).url.endsWith('/api/v1/index/status'));
 
   await api.startIndex(['D:/library/a.mp4'], 'library', 'model', false, true);
   assert.strictEqual(requests.at(-1).body.options.frame_selection, 'triplet');
@@ -73,6 +82,10 @@ async function main() {
     (error) => error.indexNotSubmitted === true && /全库失效项清理/.test(error.message));
   assert(requests.at(-1).url.endsWith('/health'), '缺少清理能力时不能提交全库索引');
   supportsLibraryPrune = true;
+
+  await assert.rejects(api.startIndex([], 'library', 'model', false, true, {}, context.Config.get(), () => false),
+    (error) => error.indexNotSubmitted && /自动索引已暂停/.test(error.message));
+  assert(requests.at(-1).url.endsWith('/health'), '开关已关闭时能力检查之后不再提交索引');
 
   await api.startIndex(['D:/library/a.mp4'], 'library', 'model', false, false);
   assert.strictEqual(

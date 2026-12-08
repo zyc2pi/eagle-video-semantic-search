@@ -51,7 +51,9 @@ try {
   let entry = store.add({ name: '夜景', categoryId: category.id, recipe: { query: '夜景' },
     view: { minDur: 2 }, matches: [{ eagleItemId: 'a', video_path: 'D:/a.mp4', original_start_frame: 5, original_end_frame: 18, start_frame: 3, end_frame: 20 }] });
   const cover = { dataUrl: 'data:image/jpeg;base64,Y292ZXI=', frame: 12, fps: 25, videoPath: 'D:/a.mp4' };
-  entry = store.setCover(entry.id, cover, entry.updatedAt);
+  const coverRevision = entry.revision || 0;
+  entry = store.setCover(entry.id, cover, entry.updatedAt, coverRevision);
+  assert.throws(() => store.setCover(entry.id, null, entry.updatedAt, coverRevision), /更新/, '旧窗口不能清除刚保存的封面');
   assert.strictEqual(entry.updatedAt, entry.createdAt, '设封面不改变搜索更新时间');
   assert.strictEqual(store.list().entries.find((e) => e.id === entry.id).cover.frame, 12);
   assert.throws(() => store.setCover(entry.id, { ...cover, dataUrl: 'javascript:alert(1)' }), /封面数据无效/);

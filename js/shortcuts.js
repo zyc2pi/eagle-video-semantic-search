@@ -1,6 +1,7 @@
 /* 全局快捷键系统 */
 const Shortcuts = (() => {
   const handlers = new Map();
+  const docs = []; // 仅用于帮助显示的按键说明（由各模块自行处理按键）
   let enabled = true;
 
   function normalize(key, modifiers = {}) {
@@ -23,8 +24,8 @@ const Shortcuts = (() => {
   }
 
   function register(shortcut, handler, options = {}) {
-    const { description = '', preventDefault = true } = options;
-    handlers.set(shortcut, { handler, description, preventDefault });
+    const { description = '', preventDefault = true, scope = 'global' } = options;
+    handlers.set(shortcut, { handler, description, preventDefault, scope });
   }
 
   function unregister(shortcut) {
@@ -68,11 +69,20 @@ const Shortcuts = (() => {
     return Array.from(handlers.entries()).map(([shortcut, entry]) => ({
       shortcut,
       description: entry.description,
+      scope: entry.scope || 'global',
     }));
+  }
+
+  function describe(display, description, scope = 'global') {
+    if (!docs.some((item) => item.display === display && item.scope === scope)) docs.push({ display, description, scope });
+  }
+
+  function getDocs() {
+    return docs.map((item) => ({ ...item }));
   }
 
   // 初始化全局监听
   document.addEventListener('keydown', handle, true);
 
-  return { register, unregister, enable, disable, getAll };
+  return { register, unregister, enable, disable, getAll, describe, getDocs };
 })();

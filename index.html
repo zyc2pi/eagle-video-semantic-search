@@ -8,8 +8,8 @@
 <body>
   <aside id="library-sidebar" class="library-sidebar" aria-label="主题仓库导航">
     <header class="library-sidebar-heading"><strong>搜索仓库</strong></header>
-    <button id="topic-search" class="library-nav-row library-new-search" type="button"><span aria-hidden="true">＋</span>新搜索</button>
-    <input id="library-query" type="search" placeholder="查找分类或主题…" aria-label="查找分类或主题">
+    <button id="topic-search" class="library-nav-row library-new-search" type="button" title="回到搜索页（保留上次结果；清空请点搜索框里的 ×）"><span aria-hidden="true">＋</span>搜索</button>
+    <input id="library-query" type="search" placeholder="查找项目、记录或主题…" aria-label="查找项目、记录或主题">
     <nav id="library-tree" class="library-tree" aria-label="分类与主题"></nav>
     <section class="library-status" aria-label="搜索服务与索引">
       <div class="library-status-row">
@@ -59,7 +59,8 @@
   <!-- 顶栏：新搜索显示搜索框，主题页显示主题标题与操作；筛选在两种页面共用。 -->
   <section class="search-row app-bar">
     <div class="query-wrap">
-      <input id="query" type="text" placeholder="用自然语言描述画面，如：夜晚的城市街道 / 人物特写（支持 -负向词；开门 → 进屋 为时序搜索）" autocomplete="off" autofocus>
+      <input id="query" type="text" placeholder="描述画面，如：夜晚的城市街道（-词 排除 · A → B 时序 · Ctrl+V 以图搜）" title="支持 -负向词 排除；「开门 → 进屋」为时序搜索；Ctrl+V 粘贴图片以图搜视频" autocomplete="off" autofocus>
+      <button id="btn-query-clear" class="query-clear" type="button" title="清空搜索词和结果，重新开始" aria-label="清空搜索">×</button>
       <button id="btn-history" class="history-toggle" title="搜索历史" tabindex="-1">▾</button>
       <div id="history-panel" class="history-panel hidden"></div>
     </div>
@@ -81,6 +82,20 @@
         </div>
       </details>
     </section>
+    <details id="color-menu" class="compact-menu">
+      <summary title="按镜头颜色搜索"><span class="color-wheel" aria-hidden="true"></span>颜色</summary>
+      <div class="menu-content color-panel">
+        <div class="color-plane-row">
+          <div id="color-plane" tabindex="0" role="group" aria-label="饱和度和亮度，左右调整饱和度，上下调整亮度"><i></i></div>
+          <div class="color-hue-track"><input id="color-hue" type="range" min="0" max="360" step="any" aria-label="色相" aria-orientation="vertical"></div>
+        </div>
+        <div id="color-presets" role="group" aria-label="常用颜色">
+          <button type="button" id="color-clear" title="清除颜色筛选" aria-label="清除颜色筛选"></button>
+        </div>
+        <label class="color-hex"><i aria-hidden="true"></i><input id="scene-color" value="#FF0000" aria-label="十六进制颜色" spellcheck="false" autocomplete="off"></label>
+        <button id="color-expand" type="button">范围内找此色</button>
+      </div>
+    </details>
     <details id="result-filter-menu" class="compact-menu">
       <summary>筛选<span id="filter-active-indicator" class="menu-indicator hidden" aria-label="已启用筛选"></span></summary>
       <div class="menu-content">
@@ -112,7 +127,7 @@
         </section>
         <section id="topic-result-filter" class="filter-section">
           <h3>已存结果范围</h3>
-          <label title="按当前结果分数筛选。Jev 精搜使用加权后的相似度。">阈值 <input id="topic-filter-threshold" type="number" min="0" step="0.5" placeholder="不限" aria-label="主题结果阈值"></label>
+          <label title="按当前结果分数筛选。Jev 精搜使用加权后的相似度。">最低分 <input id="topic-filter-threshold" type="number" min="0" step="0.5" placeholder="不限" aria-label="主题结果阈值"></label>
           <span class="filter-label">范围</span>
           <button id="topic-filter-scope" class="scope-btn" type="button" title="选择固定搜索范围（含子文件夹）">整个库</button>
           <label class="scope-follow"><input id="topic-scope-follow" type="checkbox"> 实时跟随 Eagle 选中文件夹<span id="topic-scope-follow-status" class="scope-follow-status"></span></label>
@@ -128,6 +143,16 @@
           <div id="result-tag-chips" class="tag-chips hidden" role="group" aria-label="运镜与景别快捷筛选"></div>
           <label for="result-aesthetic-min" title="只筛除已评分且低于此分数的片段，未评分的片段仍会显示。">美学分≥</label>
           <input id="result-aesthetic-min" type="number" min="0" max="100" step="0.1" placeholder="不限" title="只筛除已评分且低于此分数的片段，未评分的片段仍会显示。">
+          <span class="filter-label">片段时长</span>
+          <div class="dur-row">
+            <input id="view-min-dur" type="number" min="0" max="600" step="0.5" value="0" title="只显示不短于此秒数的场景" aria-label="片段时长下限">
+            <span>–</span>
+            <input id="result-max-dur" type="number" min="0" step="0.5" placeholder="不限" aria-label="片段时长上限">
+            <span>秒</span>
+          </div>
+          <h3 class="filter-more-heading">更多条件</h3>
+          <label for="motion-kind">片头运镜</label><div class="shot-tools"><select id="motion-kind" aria-label="片头运镜"></select><select id="motion-power" aria-label="片头动感强度"><option value="">不限强度</option><option>低</option><option>中</option><option>高</option></select><button id="motion-batch">分析运镜</button><button id="motion-folder">分析指定范围</button><span id="motion-status" role="status"></span></div>
+          <button id="shot-reset">还原排序和筛选</button>
           <label for="topic-scene-source">评分</label>
           <select id="topic-scene-source" aria-label="按人工评分筛选片段">
             <option value="all">全部片段</option><option value="manual">人工评分</option><option value="auto">未人工评分</option>
@@ -137,20 +162,124 @@
           <span id="result-membership-status" class="hint" role="status"></span>
           <label for="result-video-limit">每素材</label>
           <select id="result-video-limit" title="筛选后按相似度选出每个素材的前 N 个片段，保存和导出使用当前可见结果"><option value="0">不限片段数</option><option value="1">最高分 1 个</option><option value="3">最高分 3 个</option><option value="5">最高分 5 个</option></select>
+          <span class="filter-label">重复文件</span>
+          <label class="filter-check" title="按文件大小与内容指纹识别不同文件夹中的相同副本，重叠镜头只保留高分项">
+            <input id="result-dedup-files" type="checkbox" checked> 隐藏相同文件
+          </label>
           <label for="result-query-hits">查询命中</label>
           <input id="result-query-hits" type="number" min="0" max="8" step="1" value="0" aria-label="至少命中多少条改写查询，0 为不限" title="至少命中 N 条改写查询，0 为不限；缺少命中信息的结果仅在不限时显示">
-          <span class="filter-label">片段时长</span>
-          <div class="dur-row">
-            <input id="view-min-dur" type="number" min="0" max="600" step="0.5" value="0" title="只显示不短于此秒数的场景" aria-label="片段时长下限">
-            <span>–</span>
-            <input id="result-max-dur" type="number" min="0" step="0.5" placeholder="不限" aria-label="片段时长上限">
-            <span>秒</span>
-          </div>
           <button id="result-filter-clear" type="button">清除结果筛选</button>
           <span id="result-filter-error" class="form-error" role="status"></span>
         </section>
       </div>
     </details>
+  </section>
+
+  <div id="project-context-bar" class="project-context-bar hidden" aria-label="当前剪辑项目">
+    <span class="project-context-label">项目</span>
+    <button id="project-context-name" type="button" class="project-context-name" title="打开项目工作区"></button>
+    <span id="project-context-badge" class="project-context-badge"></span>
+    <button id="project-context-refresh" type="button" class="mini-btn hidden" title="按原条件重新搜索并更新缓存">刷新重搜</button>
+    <button id="project-context-exit" type="button" class="project-context-exit" title="退出当前项目，回到全局搜索">退出项目</button>
+  </div>
+
+  <section id="project-page" class="project-page hidden" aria-label="剪辑项目工作区">
+    <header class="project-page-header">
+      <div class="project-page-heading">
+        <div class="project-page-title-row">
+          <h1 id="project-page-title"></h1>
+          <button id="project-page-rename" type="button" class="mini-btn">重命名</button>
+        </div>
+        <p id="project-page-summary" class="hint"></p>
+      </div>
+      <div class="project-page-header-actions">
+        <button id="project-page-export" type="button" title="按当前项目主题顺序合并导出为 FCP7 XML 粗剪时间线">导出合集时间线</button>
+        <button id="project-page-delete" type="button" class="danger-ghost">删除项目</button>
+      </div>
+    </header>
+
+    <div class="project-hero-search">
+      <form id="project-search-form" class="project-search-form">
+        <input id="project-search-input" type="text" placeholder="在当前项目中描述画面，搜索结果会自动缓存到项目下…" autocomplete="off">
+        <button type="submit" class="primary">在项目中搜索</button>
+      </form>
+      <div class="project-controls-strip">
+        <button id="project-page-scope" type="button" class="project-pill-btn" title="设置此项目的默认搜索范围（含子文件夹）">范围：整个库</button>
+        <button id="project-wide" type="button" class="project-pill-btn" title="仅下一次搜索临时放开为全库">下次搜索用全库</button>
+        <details class="compact-menu project-defaults-menu">
+          <summary class="project-pill-btn">默认筛选偏好</summary>
+          <div class="menu-content project-defaults-panel">
+            <h3>项目默认筛选</h3>
+            <p class="hint">切换到此项目时自动生效，切出恢复默认。</p>
+            <label>最短时长（秒）<input id="project-def-mindur" type="number" min="0" max="600" step="0.5" placeholder="0"></label>
+            <label>最低美学分<input id="project-def-aesthetic" type="number" min="0" max="100" step="1" placeholder="不限"></label>
+            <label>每素材上限
+              <select id="project-def-limit">
+                <option value="0">不限片段数</option>
+                <option value="1">最高分 1 个</option>
+                <option value="3">最高分 3 个</option>
+                <option value="5">最高分 5 个</option>
+              </select>
+            </label>
+            <label class="filter-check"><input id="project-def-dedup" type="checkbox" checked> 隐藏相同文件</label>
+          </div>
+        </details>
+      </div>
+    </div>
+
+    <div class="project-tabs" role="tablist" aria-label="项目工作区分区">
+      <button type="button" role="tab" data-project-tab="overview" aria-selected="true" class="active">搜索缓存 <span class="tab-count">0</span></button>
+      <button type="button" role="tab" data-project-tab="topics" aria-selected="false">项目主题 <span class="tab-count">0</span></button>
+      <button type="button" role="tab" data-project-tab="inspiration" aria-selected="false"><span class="tab-icon tab-icon-spark" aria-hidden="true"></span>灵感镜头</button>
+      <button type="button" role="tab" data-project-tab="pool" aria-selected="false">参考池 <span class="tab-count">0</span></button>
+    </div>
+
+    <div class="project-tab-body">
+      <section class="project-panel-section" data-project-panel="overview">
+        <div id="project-search-list" class="project-search-list"></div>
+      </section>
+
+      <section class="project-panel-section" data-project-panel="topics" hidden>
+        <div class="project-subbar">
+          <select id="project-source" aria-label="从公共仓库选择主题"></select>
+          <button id="project-copy" type="button">从公共库复制到项目</button>
+          <span class="hint">支持拖拽或点击箭头调整段落顺序，导出合集时间线将按此顺序拼接。</span>
+        </div>
+        <div id="project-topics" class="project-topic-list"></div>
+      </section>
+
+      <section class="project-panel-section" data-project-panel="inspiration" hidden>
+        <div class="project-inspiration-box">
+          <p id="project-inspiration-cues" class="hint"></p>
+          <div class="project-subbar">
+            <select id="project-inspiration" aria-label="灵感方向">
+              <option value="related">项目相关</option>
+              <option value="color">顺色找不同画面</option>
+              <option value="layout">相近构图，优先其他来源</option>
+              <option value="aesthetic">已有高美学分</option>
+            </select>
+            <select id="project-inspiration-count" aria-label="展示数量">
+              <option value="10">展示 10 个</option>
+              <option value="20" selected>展示 20 个</option>
+              <option value="30">展示 30 个</option>
+              <option value="50">展示 50 个</option>
+              <option value="80">展示 80 个</option>
+              <option value="100">展示 100 个</option>
+            </select>
+            <button id="project-draw" type="button" class="primary">抽一批</button>
+            <button id="project-draw-wide" type="button">从全库抽</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="project-panel-section" data-project-panel="pool" hidden>
+        <div class="project-subbar">
+          <button id="project-pool-similar" type="button" class="primary">以参考池找更多相似画面</button>
+          <button id="project-pool-export" type="button">导出参考池为时间线</button>
+        </div>
+        <div id="project-pool-grid" class="project-pool-grid"></div>
+      </section>
+    </div>
   </section>
 
   <section id="warehouse-page" class="warehouse-page hidden" aria-label="搜索仓库">
@@ -179,6 +308,7 @@
   <div class="result-workspace" data-preview-layout="sidebar">
   <div class="results-pane">
   <section id="view-bar" class="view-bar hidden">
+    <span id="result-source" class="result-source hidden" role="status"></span>
     <details class="compact-menu">
       <summary>显示</summary>
       <div class="menu-content">
@@ -189,15 +319,6 @@
             <option value="top">顶部预览（双击展开）</option>
           </select>
         </label>
-        <label>排序
-          <select id="view-sort">
-            <option value="sim">相似度</option>
-            <option value="aesthetic">美学分降序</option>
-            <option value="dur">时长</option>
-            <option value="name">视频名</option>
-            <option value="continuation">接续复核顺序</option>
-          </select>
-        </label>
         <label class="scope-toggle"><input id="view-grouped" type="checkbox"> 按视频分组</label>
         <button id="btn-export-timeline-all" type="button" class="mini-btn" title="按当前筛选和排序导出全部片段，供 Premiere / DaVinci 导入">导出全部为时间线</button>
       </div>
@@ -206,28 +327,15 @@
     <button id="btn-refine-results" type="button" class="mini-btn" title="在当前筛选后的全部镜头中继续语义搜索">在结果中搜索</button>
     <button id="btn-feedback-manage" type="button" class="mini-btn hidden">管理检索样例</button>
     <button id="btn-organize-undo" type="button" class="mini-btn hidden" title="撤销最近一次收录或改分（Ctrl+Z）" disabled>撤销整理</button>
-    <span id="selection-count" class="selection-count" aria-live="polite"></span>
-    <!-- 有选中片段时才显示入口；右键菜单复用同一份内容。 -->
-    <details id="result-selection-menu" class="compact-menu">
-      <summary>整理所选</summary>
-      <div class="menu-content">
-        <h3>整理所选片段</h3>
-        <button id="btn-aesthetics" type="button" class="mini-btn" disabled>评估美学分</button>
-        <button id="btn-topic-add" type="button" class="mini-btn" disabled>添加到主题</button>
-        <button id="btn-topic-remove" type="button" class="mini-btn hidden" disabled>从主题移除</button>
-        <button id="btn-topic-score" type="button" class="mini-btn hidden" disabled>调整评分</button>
-        <button id="btn-selection-similar" type="button" class="mini-btn" disabled title="用所选片段在索引中已存的向量作为正例，找画面更像的片段">找更像所选的</button>
-        <button id="btn-selection-more" type="button" class="mini-btn hidden" disabled title="把所选加入正例后重新搜索">加入正例并重搜</button>
-        <button id="btn-selection-less" type="button" class="mini-btn hidden" disabled title="把所选设为负例（不要这类画面）后重新搜索">不要这类，重搜</button>
-        <button id="btn-eval-relevant" type="button" class="mini-btn hidden" disabled title="评测记录模式：把所选片段标为与本次查询相关">评测：标为相关</button>
-        <button id="btn-eval-irrelevant" type="button" class="mini-btn hidden" disabled title="评测记录模式：把所选片段标为与本次查询不相关">评测：标为不相关</button>
-        <button id="btn-clear-selection" class="mini-btn" disabled>取消全部选择</button>
-        <button id="btn-selection-tag" class="mini-btn" disabled>添加标签</button>
-        <button id="btn-selection-folder" class="mini-btn" disabled>添加到新文件夹</button>
-        <button id="btn-selection-timeline" type="button" class="mini-btn" disabled title="写成 FCP7 XML，记录原视频入出点，不生成新视频">导出为时间线（PR / 达芬奇）</button>
-        <button id="btn-selection-exclude-folder" type="button" class="mini-btn" disabled title="仅限一个素材；本次打开内共用，不修改 Eagle 文件夹或主题">排除此素材所在的最小子文件夹</button>
-      </div>
-    </details>
+    <label class="vb-sort">排序
+      <select id="view-sort" aria-label="排序方式">
+        <option value="sim">相似度</option>
+        <option value="aesthetic">美学分降序</option>
+        <option value="dur">时长</option>
+        <option value="name">视频名</option>
+        <option value="continuation">接续复核顺序</option>
+      </select>
+    </label>
     <span id="result-count" class="result-count"></span>
     <div id="result-refine-controls" class="refine-controls hidden">
       <span id="result-search-chain" class="hint"></span>
@@ -235,6 +343,7 @@
       <input id="result-refine-weight" type="range" min="0" max="10" step="1" value="10" aria-label="新搜索词权重，0 为只用上一轮分数，10 为只用新搜索词分数">
       <label for="result-refine-weight">新词 <output id="result-refine-new">10</output></label>
     </div>
+    <div id="active-filters" class="active-filters hidden" aria-label="生效中的筛选"></div>
   </section>
 
   <div id="frame-query-reference" class="frame-query-reference hidden">
@@ -247,6 +356,49 @@
     <button id="topic-removal-undo" type="button" class="mini-btn">撤销</button>
   </div>
   <main id="results" class="results"></main>
+  <!-- 选中片段后浮在结果区底部的操作栏：常用动作直达；「更多」与右键菜单共用同一份内容。 -->
+  <div id="selection-dock" class="selection-dock" aria-label="已选片段操作">
+    <span id="selection-count" class="selection-count" aria-live="polite"></span>
+    <button type="button" class="selection-quick" data-proxy="btn-topic-add" disabled title="把已选片段添加到主题">添加所选</button>
+    <button type="button" class="selection-quick" data-proxy="btn-selection-similar" disabled title="用已选片段作为正例，找画面更像的片段">找更像</button>
+    <button type="button" class="selection-quick" data-proxy="btn-selection-tag" disabled title="给已选素材添加标签">标签</button>
+    <button type="button" class="selection-quick" data-proxy="btn-selection-folder" disabled title="把已选素材添加到新文件夹">新文件夹</button>
+    <button type="button" class="selection-quick" data-proxy="btn-selection-timeline" disabled title="把已选片段导出为时间线（PR / 达芬奇）">导出时间线</button>
+    <details id="result-selection-menu" class="compact-menu">
+      <summary title="更多整理操作（与右键菜单相同）">更多</summary>
+      <div class="menu-content">
+        <div class="menu-group">
+          <h3>收录与评分</h3>
+          <button id="btn-aesthetics" type="button" class="mini-btn" disabled>评估美学分</button>
+          <button id="btn-topic-add" type="button" class="mini-btn" disabled>添加到主题</button>
+          <button id="btn-topic-remove" type="button" class="mini-btn hidden danger-item" disabled>从主题移除</button>
+          <button id="btn-topic-score" type="button" class="mini-btn hidden" disabled>调整评分</button>
+        </div>
+        <div class="menu-group">
+          <h3>以所选检索</h3>
+          <button id="btn-selection-similar" type="button" class="mini-btn" disabled title="用所选片段在索引中已存的向量作为正例，找画面更像的片段">找更像所选的</button>
+          <button id="btn-selection-more" type="button" class="mini-btn hidden" disabled title="把所选加入正例后重新搜索">加入正例并重搜</button>
+          <button id="btn-selection-less" type="button" class="mini-btn hidden" disabled title="把所选设为负例（不要这类画面）后重新搜索">不要这类，重搜</button>
+        </div>
+        <div class="menu-group">
+          <button id="btn-clear-selection" type="button" class="mini-btn" disabled>取消全部选择</button>
+        </div>
+        <div class="menu-group">
+          <h3>Eagle 整理与导出</h3>
+          <button id="btn-selection-tag" class="mini-btn" disabled>添加标签</button>
+          <button id="btn-selection-folder" class="mini-btn" disabled>添加到新文件夹</button>
+          <button id="btn-selection-timeline" type="button" class="mini-btn" disabled title="写成 FCP7 XML，记录原视频入出点，不生成新视频">导出为时间线（PR / 达芬奇）</button>
+          <button id="btn-selection-exclude-folder" type="button" class="mini-btn danger-item" disabled title="仅限一个素材；本次打开内共用，不修改 Eagle 文件夹或主题">排除此素材所在的最小子文件夹</button>
+        </div>
+        <div class="menu-group">
+          <h3>评测</h3>
+          <button id="btn-eval-relevant" type="button" class="mini-btn hidden" disabled title="评测记录模式：把所选片段标为与本次查询相关">评测：标为相关</button>
+          <button id="btn-eval-irrelevant" type="button" class="mini-btn hidden" disabled title="评测记录模式：把所选片段标为与本次查询不相关">评测：标为不相关</button>
+        </div>
+      </div>
+    </details>
+    <button type="button" class="selection-clear" data-proxy="btn-clear-selection" disabled title="取消全部选择（Esc）" aria-label="取消全部选择">✕</button>
+  </div>
   <div id="empty-state" class="empty-state">
     <p>先对素材库建索引，然后输入描述开始搜索。</p>
     <p class="hint">也可以：直接 Ctrl+V 粘贴一张图片以图搜视频。</p>
@@ -265,32 +417,47 @@
       <div id="preview-sequence" class="preview-sequence hidden" aria-label="时序搜索步骤"></div>
       <div id="preview-feedback" class="preview-feedback"></div>
       <div id="preview-timeline" class="preview-timeline" title="此视频的全部命中场景，点击跳转"></div>
-      <div class="preview-frame-actions">
-        <button id="btn-cover-prev-frame" type="button" class="icon-btn" title="暂停并回退一帧" aria-label="上一帧">上一帧</button>
-        <button id="btn-cover-next-frame" type="button" class="icon-btn" title="暂停并前进一帧" aria-label="下一帧">下一帧</button>
-      </div>
-      <div class="preview-actions">
-        <button id="btn-frame-visual" type="button">以当前帧找相似</button>
-        <span class="split-action">
-          <button id="btn-frame-continue" type="button">找接续画面</button>
-          <details id="continuation-menu" class="compact-menu preview-more-menu continuation-menu">
-            <summary title="接续画面的取帧位置与时长" aria-label="接续取帧设置">▾</summary>
+      <!-- 预览操作一行：逐帧 · 常用找法 · 更多找法（构图/运镜/颜色）· 主按钮；侧栏宽度不足时自动换行 -->
+      <div class="preview-playbar">
+        <div class="preview-frame-actions">
+          <button id="btn-cover-prev-frame" type="button" class="icon-btn" title="暂停并回退一帧（,）" aria-label="上一帧">上一帧</button>
+          <button id="btn-cover-next-frame" type="button" class="icon-btn" title="暂停并前进一帧（.）" aria-label="下一帧">下一帧</button>
+        </div>
+        <div class="preview-actions">
+          <button id="btn-frame-visual" type="button" title="以当前帧画面找相似">找相似</button>
+          <span class="split-action">
+            <button id="btn-frame-continue" type="button" title="找能接在这个片段后面的画面">找接续</button>
+            <details id="continuation-menu" class="compact-menu preview-more-menu continuation-menu">
+              <summary title="接续画面的取帧位置与时长" aria-label="接续取帧设置">▾</summary>
+              <div class="menu-content">
+                <label><input id="continuation-mode-end" type="radio" name="continuation-mode" value="end"> 片段结尾</label>
+                <label><input id="continuation-mode-start" type="radio" name="continuation-mode" value="start"> 片段开头</label>
+                <label><input id="continuation-mode-playhead" type="radio" name="continuation-mode" value="playhead"> 播放头之前</label>
+                <label class="continuation-seconds">取 <input id="continuation-seconds" type="number" min="0.2" max="10" step="0.1"> 秒画面</label>
+                <p class="hint">多帧画面平均后找相似，按画面内容匹配，不区分运动方向。</p>
+              </div>
+            </details>
+          </span>
+          <button id="btn-preview-more" type="button" title="把这个片段加入正例，找画面更像的片段">更多这类</button>
+          <button id="btn-preview-less" type="button" class="hidden" title="把这个片段设为负例（不要这类画面）后重新搜索（X）">不要这类</button>
+          <details id="preview-find-menu" class="compact-menu preview-more-menu preview-find-menu">
+            <summary title="按构图、运镜或颜色找">更多找法</summary>
             <div class="menu-content">
-              <label><input id="continuation-mode-end" type="radio" name="continuation-mode" value="end"> 片段结尾</label>
-              <label><input id="continuation-mode-start" type="radio" name="continuation-mode" value="start"> 片段开头</label>
-              <label><input id="continuation-mode-playhead" type="radio" name="continuation-mode" value="playhead"> 播放头之前</label>
-              <label class="continuation-seconds">取 <input id="continuation-seconds" type="number" min="0.2" max="10" step="0.1"> 秒画面</label>
-              <p class="hint">多帧画面平均后找相似，按画面内容匹配，不区分运动方向。</p>
+              <button id="layout-launch" type="button">按构图找</button>
+              <button id="motion-connect" type="button">找同向运镜</button>
+              <div class="shot-tools">
+                <button id="palette-match" type="button">以片找同色</button>
+                <button id="frame-pick-color" type="button">从画面取色</button>
+                <span id="preview-swatches" class="shot-swatches" title="点击色块按该颜色找"></span>
+              </div>
             </div>
           </details>
-        </span>
-        <button id="btn-preview-more" type="button" title="把这个片段加入正例，找画面更像的片段">更多这类</button>
-        <button id="btn-preview-less" type="button" class="hidden" title="把这个片段设为负例（不要这类画面）后重新搜索">不要这类</button>
+        </div>
+        <button id="btn-preview-add-primary" type="button" class="primary" data-proxy="btn-preview-topic-add" title="把正在预览的片段添加到主题（S）">添加此片段</button>
       </div>
       <div class="preview-secondary-actions">
         <button id="btn-reveal-all" type="button" title="在 Eagle「全部」中显示，并自动滚到这个素材">在全部中显示</button>
-        <button id="btn-locate" type="button" title="打开素材所在文件夹并选中；Eagle 不支持在文件夹内自动滚动，需要自行查找">打开所在文件夹</button>
-        <button id="btn-preview-exclude-folder" type="button" title="本次打开内共用，不修改 Eagle 文件夹或主题">排除该子文件夹</button>
+        <div id="preview-folders" class="preview-folders" aria-label="所在文件夹"></div>
         <details id="preview-more-menu" class="compact-menu preview-more-menu">
           <summary title="更多操作（只作用于当前预览片段）" aria-label="更多操作">⋯</summary>
           <div class="menu-content">
@@ -310,6 +477,7 @@
         </details>
         <button id="btn-close-preview" type="button" class="preview-close" title="收起预览（Esc）；← / → 切换结果">收起预览</button>
       </div>
+      <p id="preview-key-hint" class="preview-key-hint">← → 切换 · ↑ ↓ 按列切换 · 空格 播放 · , . 逐帧 · S 收录 · Esc 收起 · Ctrl+/ 全部快捷键<button id="preview-key-hint-close" type="button" aria-label="不再显示快捷键提示" title="不再显示">×</button></p>
       <section id="shot-analysis" class="inspector-section hidden" aria-live="polite"></section>
       <section class="inspector-section"><h3>所属主题</h3><div id="preview-membership" class="inspector-chips" aria-live="polite"></div></section>
       <section class="inspector-section inspector-tags-section"><h3>标签</h3><div id="preview-tags" class="preview-tags"></div></section>
@@ -360,29 +528,29 @@
             <button id="manual-add-top" type="button">置顶分</button>
           </div>
           <small id="manual-add-score-mode" class="hint"></small>
+          <div class="manual-add-bulk-row">
+            <label for="manual-add-bulk-score">统一打分</label>
+            <input id="manual-add-bulk-score" type="number" min="0" step="0.1" inputmode="decimal" placeholder="统一分数">
+            <button id="manual-add-bulk-apply" type="button">填写未评分</button>
+            <button id="manual-add-bulk-top" type="button">未评分设为置顶</button>
+            <label class="manual-add-only-empty"><input id="manual-add-only-empty" type="checkbox" checked>只填未评分</label>
+          </div>
         </section>
         <section class="manual-add-reference-panel">
           <h3>目标主题的参考分数</h3>
           <p id="manual-add-reference-summary" class="hint"></p>
           <div id="manual-add-references"></div>
+          <div class="manual-add-overview-heading">
+            <h3>评分总览</h3>
+            <button id="manual-add-next-empty" type="button">下一个未评分</button>
+            <span id="manual-add-overview-range" class="hint"></span>
+            <button id="manual-add-overview-prev" type="button">上一批</button>
+            <button id="manual-add-overview-next" type="button">下一批</button>
+          </div>
+          <div id="manual-add-overview" aria-label="选中片段评分总览"></div>
         </section>
       </div>
-      <div class="manual-add-bulk-row">
-        <label for="manual-add-bulk-score">统一打分</label>
-        <input id="manual-add-bulk-score" type="number" min="0" step="0.1" inputmode="decimal" placeholder="统一分数">
-        <button id="manual-add-bulk-apply" type="button">填写未评分</button>
-        <button id="manual-add-bulk-top" type="button">未评分设为置顶</button>
-        <label class="manual-add-only-empty"><input id="manual-add-only-empty" type="checkbox" checked>只填未评分</label>
-      </div>
-      <div class="manual-add-overview-heading">
-        <h3>评分总览</h3>
-        <button id="manual-add-next-empty" type="button">下一个未评分</button>
-        <span id="manual-add-overview-range" class="hint"></span>
-        <button id="manual-add-overview-prev" type="button">上一批</button>
-        <button id="manual-add-overview-next" type="button">下一批</button>
-      </div>
-      <div id="manual-add-overview" aria-label="选中片段评分总览"></div>
-      <p class="hint manual-add-keys">↑ / ↓ 调整 0.1 分 · Ctrl + ↑ / ↓ 调整 1 分 · ← / → 切换片段</p>
+      <p class="hint manual-add-keys">← / → 切换片段 · ↑ / ↓ 调整 0.1 分 · Ctrl + ↑ / ↓ 调整 1 分 · 输入框外按 1–5 快速填分</p>
       <p id="manual-add-status" role="status"></p>
       <div class="dialog-actions">
         <button id="manual-add-cancel" type="button">取消</button>
@@ -426,8 +594,8 @@
         <input id="refine-search-weight" type="range" min="0" max="10" step="1" value="10" aria-label="新搜索词权重，0 为只用上一轮分数，10 为只用新搜索词分数">
         <span>新词 <output id="refine-search-new">10</output></span>
       </div>
-      <p class="hint">只搜索当前筛选后的镜头。滑条最左只按上一轮打分，最右只按新词打分，中间各占一半。新结果可继续搜索或保存；原主题保留。</p>
-      <p class="hint">保存后会固定本次候选镜头，更新主题时继续在这些镜头中搜索。</p>
+      <p class="hint">只在当前筛选后的镜头中搜索，原主题保留。</p>
+      <details class="dialog-help"><summary>说明</summary><p class="hint">滑条最左只按上一轮打分，最右只按新词打分，中间各占一半。新结果可继续搜索或保存；保存后会固定本次候选镜头，更新主题时继续在这些镜头中搜索。</p></details>
       <p id="refine-search-error" role="status"></p>
       <div class="dialog-actions">
         <button id="refine-search-cancel" type="button">取消</button>
@@ -439,7 +607,7 @@
   <dialog id="scope-dialog">
     <div class="settings-form">
       <h3>搜索范围</h3>
-      <p class="hint">搜索和仓库主题共用此范围，按素材库记忆。选择指定或排除后会关闭“实时跟随 Eagle 选中文件夹”。</p>
+      <p class="hint">搜索和主题共用此范围，使用项目时按项目记忆。选择指定或排除后会关闭“实时跟随 Eagle 选中文件夹”。</p>
       <label class="check-row"><input type="radio" name="scope-mode" value="all"> 整个库</label>
       <label class="check-row"><input type="radio" name="scope-mode" value="custom"> 指定以下文件夹（含子文件夹，可多选）：</label>
       <label class="check-row"><input type="radio" name="scope-mode" value="exclude"> 排除以下文件夹（含子文件夹，可多选）：</label>
@@ -447,12 +615,13 @@
         <span class="hint">在下方勾选文件夹</span>
         <button id="btn-scope-add-selected" type="button">定位并勾选 Eagle 当前选中文件夹</button>
       </div>
+      <div id="folder-suggestions" class="shot-tools"></div>
       <div id="folder-tree" class="folder-tree"></div>
       <p id="scope-extra-exclusions" class="hint"></p>
-      <p class="hint">包含或排除均作用于所有子文件夹；素材属于任一排除文件夹即不参与搜索。三种搜索方式（文本/以图/以片）都遵循此范围。</p>
+      <details class="dialog-help"><summary>说明</summary><p class="hint">包含或排除均作用于所有子文件夹；素材属于任一排除文件夹即不参与搜索。三种搜索方式（文本/以图/以片）都遵循此范围。</p></details>
       <div class="dialog-actions">
-        <button id="btn-scope-apply" class="primary" type="button">应用</button>
         <button id="btn-scope-cancel" type="button">取消</button>
+        <button id="btn-scope-apply" class="primary" type="button">应用</button>
       </div>
     </div>
   </dialog>
@@ -568,151 +737,201 @@
   <dialog id="settings-dialog">
     <form id="settings-form" class="settings-form">
       <h3>设置</h3>
-      <label>外观
-        <select id="cfg-theme">
-          <option value="auto">跟随 Eagle</option>
-          <option value="dark">夜间模式</option>
-          <option value="light">浅色模式</option>
-        </select>
-      </label>
-      <p class="hint">夜间模式使用深灰背景与柔和文字，保存后立即生效。</p>
-      <label>Auto-scenes-extraction 项目路径
-        <input id="cfg-project-root" type="text" spellcheck="false">
-      </label>
-      <label>服务端口
-        <input id="cfg-port" type="number" min="1" max="65535">
-      </label>
-      <label>嵌入模型
-        <select id="cfg-model">
-          <option value="qihoo360-fg-clip2-base">qihoo360-fg-clip2-base（中文，推荐）</option>
-          <option value="openai-clip-vit-large-patch14">openai-clip-vit-large-patch14（仅英文）</option>
-        </select>
-      </label>
-      <details class="settings-group">
-        <summary>预览图缓存</summary>
-        <div class="field-pair">
-          <label>最多缓存张数
-            <input id="cfg-thumb-cache-count" type="number" min="0" max="50000" step="1" required>
-          </label>
-          <label>缓存内存上限（MB）
-            <input id="cfg-thumb-cache-mb" type="number" min="0" max="1024" step="1" required>
-          </label>
-        </div>
-        <p class="hint">主题和搜索共用，优先保留最近浏览的图片；任一上限设为 0 可关闭。保存后立即生效。此处限制图片缓存数据，不含页面显示和解码占用。看过的预览图同时按相同张数与容量（按文件大小计）保存在插件目录 cache/thumbnails，重开插件时不等搜索服务即可显示；原视频被替换后自动重新获取。</p>
-      </details>
-      <label>以图/以片搜相似阈值
-        <input id="cfg-visual-threshold" type="number" min="0" max="120" step="1">
-      </label>
-      <label>以图/以片搜保留落差（只保留与最高分差距在此之内的结果，越小越严）
-        <input id="cfg-visual-margin" type="number" min="1" max="60" step="1">
-      </label>
-      <label>其他视觉查询的聚合方式（当前帧搜索固定取最相似帧）
-        <select id="cfg-visual-agg">
-          <option value="mean">mean — 整个场景都要像（严格，推荐）</option>
-          <option value="max">max — 一帧像即命中（宽松）</option>
-        </select>
-      </label>
-      <div class="field-pair">
-        <label>片段查询采样帧数
-          <input id="cfg-visual-scene-frames" type="number" min="1" max="16" step="1">
-        </label>
-        <label>整视频查询采样帧数
-          <input id="cfg-visual-video-frames" type="number" min="1" max="32" step="1">
-        </label>
+      <div class="settings-tabs" role="tablist" aria-label="设置分组">
+        <button type="button" id="tab-general" role="tab" aria-controls="settings-general" aria-selected="true" tabindex="0">常规与外观</button>
+        <button type="button" id="tab-search" role="tab" aria-controls="settings-search" aria-selected="false" tabindex="-1">检索与模型</button>
+        <button type="button" id="tab-index" role="tab" aria-controls="settings-index" aria-selected="false" tabindex="-1">索引与性能</button>
+        <button type="button" id="tab-tools" role="tab" aria-controls="settings-tools" aria-selected="false" tabindex="-1">库工具与维护</button>
       </div>
-      <label class="check-row">
-        <input id="cfg-visual-centered" type="checkbox">
-        向量中心化（减去库平均画风再比相似度，整库画风相近时显著减少误命中；开启后视觉阈值失效，只按保留落差截断）
-      </label>
-      <details class="settings-group">
-        <summary>建索引参数（改动只影响之后索引的新视频）</summary>
-        <label>镜头代表帧
-          <select id="cfg-idx-frame-selection">
-            <option value="content_adaptive">按内容自适应选帧（推荐）</option>
-            <option value="triplet">首、中、尾三帧</option>
-            <option value="dinov3_cses">智能选帧（DINOv3 + CSES）</option>
+      <section class="settings-page" role="tabpanel" id="settings-general" aria-labelledby="tab-general">
+        <label>外观
+          <select id="cfg-theme">
+            <option value="auto">跟随 Eagle</option>
+            <option value="dark">夜间模式</option>
+            <option value="light">浅色模式</option>
           </select>
         </label>
-        <label>镜头切分方式
-          <select id="cfg-idx-shot-detection">
-            <option value="cosine">画面向量相似度（默认，最快）</option>
-            <option value="transnetv2">TransNetV2 高精度（渐变/叠化更准，需额外逐帧解码）</option>
+        <p class="hint">夜间模式使用深灰背景与柔和文字，保存后立即生效。</p>
+        <label>Auto-scenes-extraction 项目路径
+          <input id="cfg-project-root" type="text" spellcheck="false">
+        </label>
+        <label>服务端口
+          <input id="cfg-port" type="number" min="1" max="65535">
+        </label>
+        <details class="settings-group">
+          <summary>预览图缓存</summary>
+          <div class="field-pair">
+            <label>最多缓存张数
+              <input id="cfg-thumb-cache-count" type="number" min="0" max="50000" step="1" required>
+            </label>
+            <label>缓存内存上限（MB）
+              <input id="cfg-thumb-cache-mb" type="number" min="0" max="1024" step="1" required>
+            </label>
+          </div>
+          <p class="hint">主题和搜索共用，优先保留最近浏览的图片；任一上限设为 0 可关闭。保存后立即生效。此处限制图片缓存数据，不含页面显示和解码占用。看过的预览图同时按相同张数与容量（按文件大小计）保存在插件目录 cache/thumbnails，重开插件时不等搜索服务即可显示；原视频被替换后自动重新获取。</p>
+        </details>
+      </section>
+      <section class="settings-page" role="tabpanel" id="settings-search" aria-labelledby="tab-search" hidden>
+        <label>检索模型
+          <select id="cfg-model">
+            <option value="qihoo360-fg-clip2-base">FG-CLIP2（中英双语，推荐）</option>
+            <option value="openai-clip-vit-large-patch14">CLIP ViT-L/14（仅英文）</option>
           </select>
         </label>
-        <label>内容选帧上限（每镜头，重复画面会提前停止）
-          <input id="cfg-idx-content-max" type="number" min="1" max="32" step="1">
+        <details class="settings-group" id="optional-models-group" open>
+          <summary>模型管理</summary>
+          <div class="model-catalog-toolbar">
+            <label class="check-row"><input id="cfg-model-mirror" type="checkbox" checked> 使用国内镜像下载（hf-mirror.com）</label>
+            <button id="btn-refresh-model-catalog" type="button">刷新状态</button>
+          </div>
+          <div id="model-catalog-list" class="model-catalog-list">
+            <p class="hint">正在读取模型状态…</p>
+          </div>
+        </details>
+        <label>以图/以片搜最低相似度
+          <input id="cfg-visual-threshold" type="number" min="0" max="120" step="1">
         </label>
-        <p class="hint">内容选帧复用已算好的特征，按画面差异决定数量，默认上限 12 帧；DINOv3 模式最多 32 帧、耗时更高。原视频保持完整，已有索引不会自动更新。</p>
+        <label>与最高分的最大差值（越小越严格）
+          <input id="cfg-visual-margin" type="number" min="1" max="60" step="1">
+        </label>
+        <label>片段评分方式（当前帧搜索固定取最高分）
+          <select id="cfg-visual-agg">
+            <option value="mean">各帧相似度的平均分（推荐）</option>
+            <option value="max">最相似帧的分数</option>
+          </select>
+        </label>
         <div class="field-pair">
-          <label>采样间隔（每 N 帧取 1，越小越精细越慢）
-            <input id="cfg-idx-sample-interval" type="number" min="1" max="30" step="1">
+          <label>片段查询采样帧数
+            <input id="cfg-visual-scene-frames" type="number" min="1" max="16" step="1">
           </label>
-          <label>抽帧短边分辨率（px）
-            <input id="cfg-idx-resolution" type="number" min="128" max="512" step="32">
+          <label>整视频查询采样帧数
+            <input id="cfg-visual-video-frames" type="number" min="1" max="32" step="1">
           </label>
         </div>
-        <div class="field-pair">
-          <label>最小场景长度（帧，短于此合并）
-            <input id="cfg-idx-min-scene" type="number" min="1" max="120" step="1">
+        <label class="check-row">
+          <input id="cfg-visual-centered" type="checkbox">
+          减弱素材库共同画风的影响（开启后忽略最低相似度设置）
+        </label>
+        <label>DeepSeek API Key（供 AI 查询增强使用，保存后需重启服务生效）
+          <input id="cfg-deepseek-key" type="password" spellcheck="false" placeholder="sk-...">
+        </label>
+        <label class="check-row"><input id="cfg-ai-enhance" type="checkbox"> AI 查询增强（deepseek-v4-flash 中英双语改写）</label>
+        <label class="check-row"><input id="cfg-ai-expand" type="checkbox"> AI 语义扩展（在双语之外再生成同义/场景变体查询，多路合并检索，召回更全）</label>
+        <label class="check-row"><input id="cfg-ai-plan-preview" type="checkbox"> 搜索前预览 AI 改写（可修改、删除或补充查询后再搜索）</label>
+        <label>AI 增强档位（变体数量与耗时权衡）
+          <select id="cfg-ai-mode">
+            <option value="fast">fast — 变体少，最快</option>
+            <option value="balanced">balanced — 平衡（推荐）</option>
+            <option value="quality">quality — 变体多，最全</option>
+          </select>
+        </label>
+        <label class="check-row"><input id="cfg-jev-rerank" type="checkbox"> Jev 精搜（VideoJev 二阶段复核命中帧，更准但更耗时）</label>
+        <label>精搜候选数（复核初筛前 N 条，默认 30）
+          <input id="cfg-jev-top" type="number" min="10" max="200" step="1">
+        </label>
+        <label>精搜通过概率（0.1～0.95，默认 0.6）
+          <input id="cfg-jev-threshold" type="number" min="0.1" max="0.95" step="0.01">
+        </label>
+        <label class="check-row"><input id="cfg-jev-aesthetics" type="checkbox"> 随精搜评估美学分（仅对通过精搜的片段打分，复用同一帧特征）</label>
+        <p class="hint">FG-CLIP2 文本搜索建议阈值 11 左右；CLIP 建议 21 左右。切换模型后需对库重新建索引。<br>
+        以图/以片搜的图像相似度天然偏高，建议 40 左右（结果始终按相似度排序，最多返回 100 条）。</p>
+      </section>
+      <section class="settings-page" role="tabpanel" id="settings-index" aria-labelledby="tab-index" hidden>
+        <details class="settings-group">
+          <summary>建索引参数（改动只影响之后索引的新视频）</summary>
+          <label>镜头代表帧
+            <select id="cfg-idx-frame-selection">
+              <option value="content_adaptive">按内容自适应选帧（推荐）</option>
+              <option value="triplet">首、中、尾三帧</option>
+              <option value="dinov3_cses">智能选帧（DINOv3 + CSES）</option>
+            </select>
           </label>
-          <label>GPU 流水线批大小（FG-CLIP2 建议 8）
-            <input id="cfg-idx-batch" type="number" min="8" max="128" step="8">
+          <label>镜头切分方式
+            <select id="cfg-idx-shot-detection">
+              <option value="cosine">画面向量相似度（默认，最快）</option>
+              <option value="transnetv2">TransNetV2 高精度（渐变/叠化更准，需额外逐帧解码）</option>
+            </select>
           </label>
-        </div>
-        <div class="field-pair">
-          <label>场景切分阈值（余弦，越高切得越碎）
-            <input id="cfg-idx-scene-threshold" type="number" min="0.5" max="0.99" step="0.01">
+          <label>内容选帧上限（每镜头，重复画面会提前停止）
+            <input id="cfg-idx-content-max" type="number" min="1" max="32" step="1">
           </label>
-          <label>边界检测阶数（局部极小值窗口）
-            <input id="cfg-idx-localmax" type="number" min="1" max="5" step="1">
-          </label>
-        </div>
-        <label class="check-row"><input id="cfg-idx-fp16" type="checkbox"> FP16 推理（仅 NVIDIA GPU 生效，省显存更快）</label>
-        <p class="hint">已索引的视频不受参数改动影响；请使用“重建当前库索引”应用新参数，不要手动删除运行中的索引。</p>
-      </details>
-      <label>DeepSeek API Key（供 AI 查询增强使用，保存后需重启服务生效）
-        <input id="cfg-deepseek-key" type="password" spellcheck="false" placeholder="sk-...">
-      </label>
-      <label class="check-row"><input id="cfg-ai-enhance" type="checkbox"> AI 查询增强（deepseek-v4-flash 中英双语改写）</label>
-      <label class="check-row"><input id="cfg-ai-expand" type="checkbox"> AI 语义扩展（在双语之外再生成同义/场景变体查询，多路合并检索，召回更全）</label>
-      <label class="check-row"><input id="cfg-ai-plan-preview" type="checkbox"> 搜索前预览 AI 改写（可修改、删除或补充查询后再搜索）</label>
-      <label>AI 增强档位（变体数量与耗时权衡）
-        <select id="cfg-ai-mode">
-          <option value="fast">fast — 变体少，最快</option>
-          <option value="balanced">balanced — 平衡（推荐）</option>
-          <option value="quality">quality — 变体多，最全</option>
-        </select>
-      </label>
-      <label class="check-row"><input id="cfg-jev-rerank" type="checkbox"> Jev 精搜（VideoJev 二阶段复核命中帧，更准但更耗时）</label>
-      <label>精搜候选数（复核初筛前 N 条，默认 30）
-        <input id="cfg-jev-top" type="number" min="10" max="200" step="1">
-      </label>
-      <label>精搜通过概率（0.1～0.95，默认 0.6）
-        <input id="cfg-jev-threshold" type="number" min="0.1" max="0.95" step="0.01">
-      </label>
-      <label class="check-row"><input id="cfg-jev-aesthetics" type="checkbox"> 随精搜评估美学分（仅对通过精搜的片段打分，复用同一帧特征）</label>
-      <label class="check-row"><input id="cfg-eval-mode" type="checkbox"> 评测记录模式（每次搜索把排名结果和耗时记到插件 evaluation 目录，可在“整理所选”里标注相关/不相关）</label>
-      <label class="check-row"><input id="cfg-auto-check-new" type="checkbox"> 自动检查主题新素材（开窗及索引完成后在后台按各主题条件探测新命中，只在左侧标数量，不改写主题；开始搜索时自动让路）</label>
-      <label class="check-row"><input id="cfg-auto-index" type="checkbox"> 静默自动索引（插件随 Eagle 后台运行，每 10 分钟检查新素材并自动增量索引）</label>
-      <div class="btn-row">
-        <button id="btn-restart-service" type="button">重启搜索服务</button>
-        <button id="btn-rebuild-index" type="button" title="按当前库内素材全量重建索引，清理已删素材的失效条目并应用新索引参数">重建当前库索引</button>
-        <button id="btn-view-log" type="button">查看服务日志</button>
-        <button id="btn-index-jobs" type="button">索引任务记录</button>
-        <button id="btn-refresh-library" type="button">刷新素材缓存</button>
-      </div>
-      <div class="btn-row">
-        <button id="btn-stats" type="button" title="素材库统计：标签分布、时长分布、索引覆盖率">库统计</button>
-        <button id="btn-index-coverage" type="button">索引覆盖清单</button>
-        <button id="btn-dedup-scan" type="button" title="用现有索引的场景向量找出语义重复的视频，分组展示并可在 Eagle 中选中处理">查重扫描</button>
-        <button id="btn-perf-check" type="button" title="在当前素材库上只读测量素材清单、仓库读取与搜索耗时">性能自检</button>
-        <button id="btn-eval-summary" type="button" title="汇总评测记录模式下的查询与人工标注（P@10、标注子集召回、耗时）">评测汇总</button>
-        <button id="btn-index-admin" type="button" title="查看当前库各模型索引的场景数、占用和失败数，可把不用的索引移到回收目录">索引管理</button>
-        <button id="btn-export-indexes" type="button" title="使用后端离线维护工具导出一致备份">离线导出说明</button>
-        <button id="btn-import-indexes" type="button" title="使用后端离线维护工具校验导入并保留回滚备份">离线导入说明</button>
-      </div>
-      <p class="hint">FG-CLIP2 文本搜索建议阈值 11 左右；CLIP 建议 21 左右。切换模型后需对库重新建索引。<br>
-      以图/以片搜的图像相似度天然偏高，建议 40 左右（结果始终按相似度排序，最多返回 100 条）。</p>
+          <p class="hint">内容选帧复用已算好的特征，按画面差异决定数量，默认上限 12 帧；DINOv3 模式最多 32 帧、耗时更高。原视频保持完整，已有索引不会自动更新。</p>
+          <div class="field-pair">
+            <label>采样间隔（每 N 帧取 1，越小越精细越慢）
+              <input id="cfg-idx-sample-interval" type="number" min="1" max="30" step="1">
+            </label>
+            <label>抽帧短边分辨率（px）
+              <input id="cfg-idx-resolution" type="number" min="128" max="512" step="32">
+            </label>
+          </div>
+          <div class="field-pair">
+            <label>最小场景长度（帧，短于此合并）
+              <input id="cfg-idx-min-scene" type="number" min="1" max="120" step="1">
+            </label>
+            <label>GPU 流水线批大小（FG-CLIP2 建议 8）
+              <input id="cfg-idx-batch" type="number" min="8" max="128" step="8">
+            </label>
+          </div>
+          <div class="field-pair">
+            <label>场景切分阈值（余弦，越高切得越碎）
+              <input id="cfg-idx-scene-threshold" type="number" min="0.5" max="0.99" step="0.01">
+            </label>
+            <label>边界检测阶数（局部极小值窗口）
+              <input id="cfg-idx-localmax" type="number" min="1" max="5" step="1">
+            </label>
+          </div>
+          <label class="check-row"><input id="cfg-idx-fp16" type="checkbox"> FP16 推理（仅 NVIDIA GPU 生效，省显存更快）</label>
+          <p class="hint">已索引的视频不受参数改动影响。要应用新参数，请在「库工具与维护 → 索引 → 重建与离线备份」中使用「重建当前库索引」。请勿手动删除运行中的索引。</p>
+        </details>
+        <label class="check-row"><input id="cfg-auto-check-new" type="checkbox"> 自动检查主题新素材（开窗及索引完成后在后台按各主题条件探测新命中，只在左侧标数量，不改写主题；开始搜索时自动让路）</label>
+        <label class="check-row"><input id="cfg-auto-index" type="checkbox"> 静默自动索引（插件窗口打开期间每 10 分钟检查新素材并增量索引，关窗后暂停检查）</label>
+      </section>
+      <section class="settings-page" role="tabpanel" id="settings-tools" aria-labelledby="tab-tools" hidden>
+        <section class="settings-tool-group" aria-labelledby="settings-tools-library">
+          <h4 id="settings-tools-library">素材库</h4>
+          <div class="settings-tool-actions">
+            <button id="btn-stats" type="button" title="素材库统计：标签分布、时长分布、索引覆盖率">库统计</button>
+            <button id="btn-dedup-scan" type="button" title="用现有索引的场景向量找出语义重复的视频，分组展示并可在 Eagle 中选中处理">查重扫描</button>
+            <button id="btn-refresh-library" type="button">刷新素材缓存</button>
+          </div>
+        </section>
+        <section class="settings-tool-group" aria-labelledby="settings-tools-index">
+          <h4 id="settings-tools-index">索引</h4>
+          <div>
+            <div class="settings-tool-actions">
+              <button id="btn-index-coverage" type="button">索引覆盖清单</button>
+              <button id="btn-index-jobs" type="button">索引任务记录</button>
+              <button id="btn-index-admin" type="button" title="查看当前库各模型索引的场景数、占用和失败数，可把不用的索引移到回收目录">索引管理</button>
+            </div>
+            <details class="settings-tool-advanced">
+              <summary>重建与离线备份</summary>
+              <div class="settings-tool-actions">
+                <button id="btn-rebuild-index" type="button" title="按当前库内素材全量重建索引，清理已删素材的失效条目并应用新索引参数">重建当前库索引</button>
+                <button id="btn-export-indexes" type="button" title="使用后端离线维护工具导出一致备份">离线导出说明</button>
+                <button id="btn-import-indexes" type="button" title="使用后端离线维护工具校验导入并保留回滚备份">离线导入说明</button>
+              </div>
+            </details>
+          </div>
+        </section>
+        <section class="settings-tool-group" aria-labelledby="settings-tools-service">
+          <h4 id="settings-tools-service">服务诊断</h4>
+          <div class="settings-tool-actions">
+            <button id="btn-view-log" type="button">查看服务日志</button>
+            <button id="btn-perf-check" type="button" title="在当前素材库上只读测量素材清单、仓库读取与搜索耗时">性能自检</button>
+            <button id="btn-restart-service" type="button">重启搜索服务</button>
+          </div>
+        </section>
+        <section class="settings-tool-group" aria-labelledby="settings-tools-evaluation">
+          <h4 id="settings-tools-evaluation">搜索评测</h4>
+          <div>
+            <div class="settings-tool-actions">
+              <label class="check-row"><input id="cfg-eval-mode" type="checkbox" aria-describedby="settings-eval-hint"> 评测记录模式</label>
+              <button id="btn-eval-summary" type="button" title="汇总评测记录模式下的查询与人工标注（P@10、标注子集召回、耗时）">评测汇总</button>
+            </div>
+            <p id="settings-eval-hint" class="hint">排名和耗时写入插件的 evaluation 目录，可在「整理所选」中标注相关性。</p>
+          </div>
+        </section>
+      </section>
       <div class="dialog-actions">
         <p id="settings-error" class="form-error" role="alert"></p>
         <button id="btn-save-settings" value="save" class="primary">保存</button>
@@ -722,6 +941,13 @@
     </form>
   </dialog>
 
+  <dialog id="frame-color-dialog"><form method="dialog" class="project-panel"><h2>点选画面颜色</h2>
+    <canvas id="frame-color-canvas" aria-label="从停帧取色"></canvas><button>取消</button>
+  </form></dialog>
+  <dialog id="layout-dialog"><form method="dialog" class="project-panel"><h2>以当前帧找构图</h2>
+    <label for="layout-anchor">优先画面特征（可选）</label><input id="layout-anchor" placeholder="背影、双人中景、侧脸特写">
+    <div class="shot-tools"><button id="layout-search" value="search" class="primary">找构图</button><button value="cancel">取消</button></div>
+  </form></dialog>
   <script src="js/dom.js"></script>
   <script src="js/shortcuts.js"></script>
   <script src="js/searchCache.js"></script>
@@ -736,6 +962,12 @@
   <script src="js/indexer.js"></script>
   <script src="js/thumbDiskCache.js"></script>
   <script src="js/previewPlayer.js"></script>
+  <script src="js/thumbLoader.js"></script>
+  <script src="js/colorPicker.js"></script>
+  <script src="js/shotTools.js"></script>
+  <script src="js/editProjects.js"></script>
+  <script src="js/previewInspector.js"></script>
+  <script src="js/fileDedup.js"></script>
   <script src="js/search.js"></script>
   <script src="js/mediaDrag.js"></script>
   <script src="js/timelineExport.js"></script>
@@ -757,6 +989,7 @@
   <script src="js/libraryTools.js"></script>
   <script src="js/shotAnalysis.js"></script>
   <script src="js/settingsPanel.js"></script>
+  <script src="js/scopeController.js"></script>
   <script src="js/plugin.js"></script>
 </body>
 </html>

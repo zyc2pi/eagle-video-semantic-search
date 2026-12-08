@@ -8,6 +8,7 @@ const WarehouseCards = (() => {
     let data;
     let thumbnailObserver;
     let warehouseRenderToken = 0;
+    let renderedSignature = null;
     const selectedEntries = new Set();
     let visibleEntryIds = [];
     let selectionAnchor = null;
@@ -17,9 +18,58 @@ const WarehouseCards = (() => {
     const pageSize = 60;
     const viewPreferenceKey = 'eagle-semantic-warehouse-view';
 
+    function computeSignature(snapshot) {
+      const query = $('warehouse-query').value.trim().toLocaleLowerCase();
+      const category = $('warehouse-category').value;
+      const projectKey = category === '' && typeof EditProjects !== 'undefined'
+        ? [...EditProjects.projectTopicIds()].sort().join(',') : '';
+      const entriesKey = snapshot._fingerprint
+        || JSON.stringify((snapshot.entries || []).map((e) => [e.id, e.name, e.categoryId || '', e.favorite === true, e.revision || 0, e.updatedAt || '', e.newKeys?.length || 0]));
+      const categoriesKey = JSON.stringify((snapshot.categories || []).map((c) => [c.id, c.name, c.parentId || '']));
+      const warningsKey = [...new Set(snapshot.warnings || [])].join('\0');
+      return JSON.stringify([SearchRecipe.normalize(state.library), entriesKey, categoriesKey, warningsKey, projectKey, query, category, state.favoritesOnly, state.viewMode]);
+    }
+
+    function restoreScroll(grid, position, showNotice) {
+      let noticed = false;
+      const apply = (allowNotice) => {
+        if (document.body.dataset.page !== 'warehouse' || state.library !== eagle.library.path) return;
+        const anchor = position?.anchorId
+          ? [...grid.querySelectorAll('.warehouse-card')].find((card) => card.dataset.entryId === position.anchorId)
+          : null;
+        const desired = anchor
+          ? grid.scrollTop + anchor.getBoundingClientRect().top - grid.getBoundingClientRect().top - position.anchorOffset
+          : position?.scrollTop;
+        if (desired != null) grid.scrollTop = Math.max(0, Number(desired) || 0);
+        if (allowNotice && showNotice && !noticed && grid.scrollTop > 0) {
+          noticed = true;
+          showPositionNotice(grid);
+        }
+      };
+      apply(false);
+      requestAnimationFrame(() => apply(true));
+    }
+
+    function reuse(snapshot, position = null, { wasWarehouse = false } = {}) {
+      const grid = $('warehouse-grid');
+      if (!renderedSignature || !grid.childElementCount) return false;
+      if (position?.rendered && position.rendered > state.rendered) return false;
+      if (computeSignature(snapshot) !== renderedSignature) return false;
+      cancelBoxSelection();
+      clearTimeout(queryTimer);
+      closeContextMenu();
+      WarehouseNavigation.refresh(data || snapshot);
+      syncSelectionCards();
+      syncBatchActions();
+      if (!wasWarehouse && position) restoreScroll(grid, position, true);
+      else if (wasWarehouse) hidePositionNotice();
+      return true;
+    }
+
     function renderCards(position = null) {
       data = hooks.getData();
-      WarehouseNavigation.refresh();
+      renderedSignature = computeSignature(data);
+      WarehouseNavigation.refresh(data);
       cancelBoxSelection();
       const token = ++warehouseRenderToken;
       hidePositionNotice();
@@ -34,8 +84,10 @@ const WarehouseCards = (() => {
       const query = $('warehouse-query').value.trim().toLocaleLowerCase();
       const category = $('warehouse-category').value;
       const categoryIds = ArchiveStore.categoryTree(data.categories).byId.get(category)?.ids || new Set([category]);
+      const projectTopics = category === '' && typeof EditProjects !== 'undefined' ? EditProjects.projectTopicIds() : null;
       const entries = data.entries.filter((entry) => entry.name.toLocaleLowerCase().includes(query)
-        && (category === '*' || categoryIds.has(entry.categoryId || '')) && (!state.favoritesOnly || entry.favorite === true))
+        && (category === '*' || categoryIds.has(entry.categoryId || '')) && !projectTopics?.has(entry.id)
+        && (!state.favoritesOnly || entry.favorite === true))
         .sort((a, b) => Number(b.favorite === true) - Number(a.favorite === true)
           || String(b.updatedAt).localeCompare(String(a.updatedAt)));
       visibleEntryIds = entries.map((entry) => entry.id);
@@ -53,35 +105,60 @@ const WarehouseCards = (() => {
         grid.appendChild(empty);
         return;
       }
-      // 自选封面直接读快照；默认抽取命中片段画面，复用全局缩略图并发队列。
+      // 自选封面直接读快照；默认封面只读首帧摘要（不整包 hydrate matches），限制并发避免大库刷新峰值。
       const entriesById = new Map(entries.map((entry) => [entry.id, entry]));
+      const coverQueue = [];
+      let coverRunning = 0;
+      const drainCoverQueue = () => {
+        while (coverRunning < 6 && coverQueue.length) {
+          const task = coverQueue.shift();
+          coverRunning += 1;
+          Promise.resolve().then(task).finally(() => { coverRunning -= 1; drainCoverQueue(); });
+        }
+      };
+      const loadCoverCard = async (cover, entry) => {
+        if (token !== warehouseRenderToken || !cover.isConnected) return;
+        const archive = store();
+        try { await archive.hydrateEntry(entry, ['cover']); }
+        catch { if (cover.isConnected) cover.title = '封面或结果资源无法读取，请从历史版本恢复'; return; }
+        if (token !== warehouseRenderToken || !cover.isConnected) return;
+        const image = node('img');
+        image.alt = entry.cover ? `${entry.name}的自选封面` : `${entry.name}的片段封面`;
+        cover.prepend(image);
+        const loadDefault = async () => {
+          let match;
+          try {
+            match = typeof archive.readCoverMatchAsync === 'function'
+              ? await archive.readCoverMatchAsync(entry)
+              : (await archive.hydrateEntry(entry, ['matches'], {})).matches?.[0];
+          } catch {
+            image.remove();
+            if (cover.isConnected) cover.title = '封面或结果资源无法读取，请从历史版本恢复';
+            return;
+          }
+          if (token !== warehouseRenderToken || !cover.isConnected || !image.isConnected) return;
+          if (!match) { image.remove(); return; }
+          const frame = Math.min(Math.max(Number(match.start_frame) || 0, 3), Number(match.end_frame) || 3);
+          Search.loadThumbnail(image, Api.previewUrl(match.video_path, frame), () => {
+            const item = Bridge.itemForPath(match.video_path);
+            if (item?.thumbnailURL) Search.loadThumbnail(image, item.thumbnailURL, () => image.remove());
+            else image.remove();
+          });
+        };
+        if (/^data:image\/jpeg;base64,/.test(entry.cover?.dataUrl || '')) {
+          image.onerror = () => { image.onerror = null; void loadDefault(); };
+          image.src = entry.cover.dataUrl;
+        } else await loadDefault();
+      };
       const observer = new IntersectionObserver((observations) => {
-        observations.forEach(async (observation) => {
+        observations.forEach((observation) => {
           if (!observation.isIntersecting) return;
           const cover = observation.target;
           observer.unobserve(cover);
           const entry = entriesById.get(cover.dataset.id);
           if (!entry) return;
-          try { await store().hydrateEntry(entry, ['cover', 'matches']); }
-          catch { cover.title = '封面或结果资源无法读取，请从历史版本恢复'; return; }
-          if (!cover.isConnected) return;
-          const match = entry.matches[0];
-          const image = node('img');
-          image.alt = entry.cover ? `${entry.name}的自选封面` : `${entry.name}的片段封面`;
-          cover.prepend(image);
-          const loadDefault = () => {
-            if (!match) { image.remove(); return; }
-            const frame = Math.min(Math.max(Number(match.start_frame) || 0, 3), Number(match.end_frame) || 3);
-            Search.loadThumbnail(image, Api.previewUrl(match.video_path, frame), () => {
-              const item = Bridge.itemForPath(match.video_path);
-              if (item?.thumbnailURL) Search.loadThumbnail(image, item.thumbnailURL, () => image.remove());
-              else image.remove();
-            });
-          };
-          if (/^data:image\/jpeg;base64,/.test(entry.cover?.dataUrl || '')) {
-            image.onerror = () => { image.onerror = null; loadDefault(); };
-            image.src = entry.cover.dataUrl;
-          } else loadDefault();
+          coverQueue.push(() => loadCoverCard(cover, entry));
+          drainCoverQueue();
         });
       }, { root: grid, rootMargin: '160px' });
       thumbnailObserver = observer;
@@ -103,8 +180,8 @@ const WarehouseCards = (() => {
         body.append(heading,
           node('p', 'warehouse-count', `${(entry.summary?.videos ?? countVideos(entry.matches)).toLocaleString('zh-CN')} 个素材 · ${(entry.summary?.matches ?? entry.matches.length).toLocaleString('zh-CN')} 个片段`),
           node('p', 'warehouse-date', `最近更新 ${dateText(entry.updatedAt)}`));
+        // 卡片不显示「本次新增 N 个片段」；新增标记仍保留在存档和主题内的片段卡片上。
         if (entry.legacy || Object.getOwnPropertyDescriptor(entry, 'recipe')?.value === null) body.append(node('span', 'warehouse-legacy', '旧存档 · 更新前补齐条件'));
-        else if (entry.newKeys?.length) body.append(node('span', 'warehouse-added', `本次新增 ${entry.newKeys.length} 个片段`));
         openButton.append(cover, body);
         openButton.addEventListener('click', (event) => {
           if (event.ctrlKey || event.metaKey || event.shiftKey) {
@@ -134,7 +211,17 @@ const WarehouseCards = (() => {
         chooseCover.title = '打开主题，选择素材并将预览的当前帧设为封面';
         chooseCover.addEventListener('click', () => attempt(async () => {
           await load(entry);
-          hooks.toast('选择一个素材，拖动预览进度或逐帧调整，再点击”当前帧设为封面”。', false, 6500);
+          // 直接打开首个片段的预览并展开「⋯」，定位画面后即可设为封面。
+          const first = Search.getAllMatches()[0];
+          if (first && Search.openPreviewByKey(ArchiveStore.sceneKey(first))) {
+            requestAnimationFrame(() => {
+              const menu = document.getElementById('preview-more-menu');
+              if (menu && !menu.open) menu.open = true;
+            });
+            hooks.toast('拖动进度或用 , . 逐帧定位画面，再点「当前帧设为封面」', false, 5000);
+          } else {
+            hooks.toast('选择一个素材，拖动预览进度或逐帧调整，再点击「⋯ → 当前帧设为封面」。', false, 6500);
+          }
         }));
         const edit = node('button', '', '编辑');
         edit.type = 'button';
@@ -328,6 +415,18 @@ const WarehouseCards = (() => {
         { label: '批量修改分类', run: () => batchEditEntries() },
         { label: '删除所选主题', run: () => batchEditEntries(true) },
       ];
+      if (typeof EditProjects !== 'undefined') {
+        const projects = EditProjects.listProjects();
+        for (const p of projects) {
+          actions.push({
+            label: `复制到项目「${p.name}」`,
+            run: async () => {
+              const ids = [...selectedEntries];
+              for (const id of ids) await EditProjects.copyTopicToProject(id, p.id);
+            },
+          });
+        }
+      }
       actions.forEach((item) => {
         const button = node('button', '', item.label);
         button.type = 'button';
@@ -488,8 +587,9 @@ const WarehouseCards = (() => {
       initBoxSelection();
     }
 
-    return { init, state, render: renderCards, syncViewButtons,
-      clearSelection: () => selectedEntries.clear(), closeContextMenu: () => closeContextMenu(),
+    return { init, state, render: renderCards, reuse, syncViewButtons,
+      clearSelection: () => { selectedEntries.clear(); syncSelectionCards(); syncBatchActions(); },
+      closeContextMenu: () => closeContextMenu(),
       cancelBoxSelection: () => cancelBoxSelection(), clearQuery: () => clearTimeout(queryTimer) };
   }
 

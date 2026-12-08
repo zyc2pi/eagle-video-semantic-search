@@ -45,7 +45,9 @@ async function main() {
     el.previewRetry = document.getElementById('retry'); el.btnLocate = document.getElementById('locate');
   } };
   return {\n    bindDom,`);
-    await page.addScriptTag({ path: path.join(root, 'js/previewPlayer.js') });
+    for (const name of ['thumbLoader', 'fileDedup', 'previewInspector', 'previewPlayer']) {
+      await page.addScriptTag({ path: path.join(root, 'js', name + '.js') });
+    }
     await page.addScriptTag({ content: source });
     await page.evaluate((m) => {
       window.securityFixture.setup();

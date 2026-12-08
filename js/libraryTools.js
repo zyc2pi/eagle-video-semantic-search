@@ -80,7 +80,7 @@ const LibraryTools = (() => {
     const library = eagle.library.path;
     const model = h('select', { attrs: { 'aria-label': '索引模型' } });
     const status = h('select', { attrs: { 'aria-label': '覆盖状态' } },
-      ...[['missing', '未处理'], ['failed', '失败'], ['skipped', '跳过'], ['indexed', '已索引'], ['unknown', '已处理，状态未知']]
+      ...[['missing', '未处理'], ['offline', '源文件缺失'], ['failed', '失败'], ['skipped', '跳过'], ['indexed', '已索引'], ['unknown', '已处理，状态未知']]
         .map(([value, text]) => h('option', { value, text })));
     const summary = h('p', { className: 'hint', attrs: { role: 'status' }, text: '正在读取覆盖清单…' });
     const list = h('div', { className: 'coverage-list' });
@@ -123,8 +123,11 @@ const LibraryTools = (() => {
         for (const [key, field] of [['indexed', 'indexedPaths'], ['skipped', 'skippedPaths'], ['failed', 'failedPaths'], ['unknown', 'processedPaths']]) {
           paths[key] = new Set(coverages.flatMap((coverage) => coverage[field]).map(Bridge.normalizePath));
         }
-        rows = videos.map((item) => ({ item, status: ['indexed', 'skipped', 'failed', 'unknown']
-          .find((key) => paths[key].has(Bridge.normalizePath(item.filePath))) || 'missing' }));
+        rows = videos.map((item) => {
+          const path = Bridge.normalizePath(item.filePath);
+          const covered = ['indexed', 'skipped', 'failed', 'unknown'].find((key) => paths[key].has(path));
+          return { item, status: covered || (Bridge.libraryVideoFileExists(item.filePath) ? 'missing' : 'offline') };
+        });
         summary.textContent = [...status.options].map((option) => `${option.text} ${rows.filter((row) => row.status === option.value).length}`).join(' · ')
           + (indexes.length ? '。具体原因可查看对应索引任务记录。' : '。该模型尚无索引。');
         render();

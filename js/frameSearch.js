@@ -113,6 +113,7 @@ const FrameSearch = (() => {
       const payload = { video_path: match.video_path, start_frame: start, end_frame: end,
         source_name: match.video_name, source_fps: fps, continuation: mode };
       hooks.toast('正在以这段画面查找接续镜头…');
+      if (typeof EditProjects !== 'undefined') EditProjects.signal(match, 'reference');
       report(await Search.runVisual(payload, context, `接续「${rangeLabel(match.video_name, start, end, fps)}」`));
     } catch (error) {
       if (token === undefined || token === generation) hooks.toast(error.message, true, 6500);
@@ -151,12 +152,13 @@ const FrameSearch = (() => {
     return true;
   }
 
-  async function visual() {
+  async function visual(composition = false) {
     let token;
     try {
       checkReady();
       token = ++generation;
       setBusy(true);
+      const source = Search.getActiveMatch?.();
       const frame = await capture();
       if (token !== generation) return;
       const context = await hooks.resolveScope();
@@ -165,7 +167,13 @@ const FrameSearch = (() => {
       // 单帧找画面采用候选最相似帧；不改写其他搜索的全局聚合设置。
       context.config = { ...context.config, visualAgg: 'max' };
       hooks.toast('正在以当前帧搜索相似画面…');
-      report(await Search.runVisual(payload(frame), context, `画面「${label(frame)}」`));
+      if (source && typeof EditProjects !== 'undefined') EditProjects.signal(source, 'reference');
+      const request = payload(frame);
+      const anchor = composition ? $('layout-anchor').value.trim() : '';
+      if (composition) { request.composition = true; context.config.visualCentered = false; }
+      const result = anchor ? await Search.runHybrid(anchor, request, context)
+        : await Search.runVisual(request, context, `画面「${label(frame)}」`);
+      report(result);
     } catch (error) {
       if (token === undefined || token === generation) hooks.toast(error.message, true, 6500);
     } finally {
@@ -181,7 +189,13 @@ const FrameSearch = (() => {
 
   function init(options) {
     hooks = options;
-    $('btn-frame-visual').addEventListener('click', visual);
+    $('btn-frame-visual').addEventListener('click', () => visual());
+    $('layout-launch')?.addEventListener('click', () => {
+      const video=$('preview-video');
+      video?.pause?.();
+      $('layout-dialog').showModal();
+    });
+    $('layout-search')?.addEventListener('click', () => visual(true));
     $('btn-frame-continue').addEventListener('click', continuation);
     ['continuation-mode-end', 'continuation-mode-start', 'continuation-mode-playhead', 'continuation-seconds']
       .forEach((id) => $(id).addEventListener('change', saveContinuationControls));

@@ -202,5 +202,5 @@ const ExampleSearch = (() => {
     $('btn-sequence-search').addEventListener('click', () => openSequenceDialog(parseSequence($('query').value.trim()) || []));
   }
 
-  return { init, updateButtons, parseSequence, sequence, report, openSequenceDialog, mergeExamples };
+  return { init, updateButtons, parseSequence, sequence, report, openSequenceDialog, mergeExamples, feedback };
 })();

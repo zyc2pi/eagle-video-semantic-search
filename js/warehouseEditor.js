@@ -140,12 +140,12 @@ const WarehouseEditor = (() => {
         checkIdle();
         const navigation = beginNavigation();
         const recipe = Search.getRecipe();
-        if (!recipe) throw new Error('旧存档请先在仓库中编辑并补齐条件');
-        if (!hooks.current()) {
+        if (!recipe && hooks.current()) throw new Error('旧存档请先在仓库中编辑并补齐条件');
+        if (recipe && !hooks.current()) {
           const context = await SearchRecipe.currentContext();
           if (!currentNavigation(navigation)) return;
           checkIdle();
-          recipe.scope = context.scope;
+          if (!recipe.wholeLibraryOnce) recipe.scope = context.scope;
           recipe.time = context.time;
           if (recipe.kind === 'text') recipe.config.threshold = Search.getArchiveFilter().minScore ?? 0;
           // 时序查询的阈值在服务端按步骤生效，沿用本次请求时的值。
@@ -154,7 +154,7 @@ const WarehouseEditor = (() => {
         savingView = Search.getView();
         if (!savingMatches.length) throw new Error('当前筛选下没有可保存的结果');
         hooks.reloadData();
-        draft = await SearchRecipe.persistSource(recipe);
+        draft = recipe ? await SearchRecipe.persistSource(recipe) : null;
         if (!currentNavigation(navigation)) return;
         checkIdle();
         editing = null;
@@ -162,6 +162,10 @@ const WarehouseEditor = (() => {
         $('warehouse-editor-title').textContent = '保存到仓库';
         $('warehouse-editor-hint').textContent = `保存 ${countVideos(savingMatches)} 个素材 / ${savingMatches.length} 个片段及当前筛选条件。`;
         fillEditor(null, draft, savingView);
+        if (!draft) {
+          $('entry-name').value = Search.getLastQuery() || '片段选集';
+          $('warehouse-editor-hint').textContent = `保存当前 ${savingMatches.length} 个片段作为独立选集`;
+        }
         $('entry-submit').textContent = '保存主题';
         $('warehouse-editor').showModal();
       });
@@ -243,6 +247,10 @@ const WarehouseEditor = (() => {
         editorCategoryPicker.setDisabled(true);
         if (!editing) {
           const entry = store().add({ name, categoryId, recipe: draft, view: savingView, matches: savingMatches });
+          if (typeof EditProjects !== 'undefined') {
+            try { EditProjects.attach(entry.id); }
+            catch (error) { hooks.toast('主题已保存到仓库，关联项目失败：'+error.message,true); }
+          }
           rememberCategory(editingLibrary, entry.categoryId);
           hooks.reloadData();
           await load(entry);
@@ -286,7 +294,9 @@ const WarehouseEditor = (() => {
       $('entry-delete').addEventListener('click', () => attempt(() => {
         checkIdle();
         confirmButton($('entry-delete'), () => {
-          store().remove(editing.id);
+          if (editingLibrary !== eagle.library.path) throw new Error('素材库已切换，请重新打开并确认');
+          const [result] = store().removeEntries([editing]).results;
+          if (!result.ok) throw new Error(result.error);
           if (hooks.current()?.id === editing.id) detachTopic();
           $('warehouse-editor').close();
           open();

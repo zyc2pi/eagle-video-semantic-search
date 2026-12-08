@@ -114,6 +114,14 @@ assert.strictEqual(files.get(file), original, '打开主题不能向此前搜索
 session = firstSession;
 recorder.judge(true, [match]);
 assert.strictEqual(JSON.parse(files.get(file)).cases[0].judgments['item:0:9'], true);
+for (const topK of [30, 100]) listeners.get('search-complete')({ detail: {
+  recipe: { kind: 'text', config: { jevRerank: true, jevRerankTopK: topK, useAestheticScore: true } },
+  jevModel: 'VideoJev-2B', latencyMs: 5, timings: { firstBatchMs: 8, renderAfterResponseMs: 3 },
+} });
+const variants = JSON.parse(files.get(file)).cases;
+assert.strictEqual(new Set(variants.map((item) => item.variant)).size, 3);
+assert.strictEqual(variants[2].config.jevRerankTopK, 100);
+assert.strictEqual(variants[2].timings.renderAfterResponseMs, 3);
 const incompatible = '{"schemaVersion":2,"cases":[]}';
 files.set(file, incompatible);
 session = Symbol();

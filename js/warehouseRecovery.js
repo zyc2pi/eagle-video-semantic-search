@@ -102,24 +102,28 @@ const WarehouseRecovery = (() => {
     const historyHeading = node('h3', 'recovery-section-heading', '历史版本');
     const historyList = node('div', 'recovery-list');
     history.append(historyHeading, node('p', 'recovery-hint recovery-section-note', '恢复将替换整个仓库；恢复时会校验主题资源。'), historyList); body.append(history);
-    const versions = archive.backups();
-    historyHeading.append(node('span', 'recovery-count', String(versions.length)));
-    if (!versions.length) historyList.append(node('p', 'recovery-empty', '暂无备份，首次成功写入后的下一次修改开始备份'));
-    versions.forEach((item) => {
-      const row = node('div', 'recovery-row');
-      const info = node('div', 'recovery-row-info');
-      info.append(node('p', 'recovery-row-title', dateText(Number(item.name.split('-')[0]))),
-        node('p', 'recovery-hint', item.valid ? `${item.count} 个主题` : '备份损坏，无法恢复'));
-      const button = node('button', '', '恢复此版本'); button.type = 'button'; button.disabled = !item.valid;
-      button.addEventListener('click', () => run(() => {
-        guard();
-        if (button.dataset.confirming !== '1') {
-          button.dataset.confirming = '1'; button.textContent = '再次点击确认恢复整库'; return;
-        }
-        archive.restoreBackup(item.name); button.dataset.completed = 'true'; button.disabled = true; detachTopic();
-        status.textContent = '已恢复；恢复前的文件已另存为备份'; return open();
-      })); row.append(info, button); historyList.append(row);
-    });
+    historyList.textContent = '正在读取备份…';
+    archive.backupsAsync().then((versions) => {
+      if (!dialog.open || !dialog.contains(historyList) || library !== eagle.library.path) return;
+      historyList.replaceChildren();
+      historyHeading.append(node('span', 'recovery-count', String(versions.length)));
+      if (!versions.length) historyList.append(node('p', 'recovery-empty', '暂无备份，首次成功写入后的下一次修改开始备份'));
+      versions.forEach((item) => {
+        const row = node('div', 'recovery-row');
+        const info = node('div', 'recovery-row-info');
+        info.append(node('p', 'recovery-row-title', dateText(Number(item.name.split('-')[0]))),
+          node('p', 'recovery-hint', item.valid ? `${item.count} 个主题` : '备份损坏，无法恢复'));
+        const button = node('button', '', '恢复此版本'); button.type = 'button'; button.disabled = !item.valid;
+        button.addEventListener('click', () => run(() => {
+          guard();
+          if (button.dataset.confirming !== '1') {
+            button.dataset.confirming = '1'; button.textContent = '再次点击确认恢复整库'; return;
+          }
+          archive.restoreBackup(item.name); button.dataset.completed = 'true'; button.disabled = true; detachTopic();
+          status.textContent = '已恢复；恢复前的文件已另存为备份'; return open();
+        })); row.append(info, button); historyList.append(row);
+      });
+    }).catch((error) => { historyList.textContent = `备份读取失败：${error.message}`; });
     const transfer = node('details', 'recovery-tools');
     transfer.append(node('summary', '', '导入、导出与维护'));
     const transferBody = node('div', 'recovery-tools-body');
