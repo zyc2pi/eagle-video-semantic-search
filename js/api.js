@@ -224,7 +224,7 @@ const Api = (() => {
     return jevPost('/api/v1/score_aesthetics', { clips }, 'jev_aesthetics', options);
   }
 
-  function search(query, indices, threshold, allowedVideoPaths = null, cfg = Config.get(), requestOptions = {}) {
+  async function search(query, indices, threshold, allowedVideoPaths = null, cfg = Config.get(), requestOptions = {}) {
     const enabled = !!(cfg.jevRerank ?? cfg.miniRerank);
     const body = withSearchScope({
       query,
@@ -240,11 +240,29 @@ const Api = (() => {
       use_jev_rerank: enabled, jev_rerank_top_k: cfg.jevRerankTopK ?? 30,
       jev_rerank_threshold: cfg.jevRerankThreshold ?? 0.6, use_aesthetic_score: enabled && !!cfg.useAestheticScore,
       ...(requestOptions.omitResultGroups ? { omit_result_groups: true } : {}),
+      // 后台仓库写入器直接消费对象，独立批量检索使用自己的场景表。
+      ...(requestOptions.omitResultGroups && !requestOptions.archiveRequest ? { compact_matches: true } : {}),
       // 用户在搜索前确认/编辑过的 AI 计划；后端校验后直接复用，不再调用 AI。
       ...(cfg.aiEnhance && requestOptions.aiPlan ? { precomputed_plan: requestOptions.aiPlan } : {}),
     }, allowedVideoPaths, requestOptions);
-    return enabled ? jevPost('/api/v1/search', body, 'jev_rerank', requestOptions)
-      : post('/api/v1/search', body, DEFAULT_TIMEOUT_MS, requestOptions);
+    const response = enabled ? await jevPost('/api/v1/search', body, 'jev_rerank', requestOptions)
+      : await post('/api/v1/search', body, DEFAULT_TIMEOUT_MS, requestOptions);
+    const data = response.data;
+    if (!response.ok || !data?.success || data.match_fields === undefined) return response;
+    const fields = data.match_fields;
+    if (!Array.isArray(fields) || !fields.length || new Set(fields).size !== fields.length
+        || fields.some((key) => typeof key !== 'string' || key === '__proto__') || !Array.isArray(data.matches)) {
+      throw new Error('搜索结果字段表无效');
+    }
+    for (let i = 0; i < data.matches.length; i++) {
+      const row = data.matches[i];
+      if (!Array.isArray(row) || row.length !== fields.length) throw new Error('搜索结果片段字段数量不一致');
+      const match = {};
+      for (let j = 0; j < fields.length; j++) match[fields[j]] = row[j];
+      data.matches[i] = match;
+    }
+    delete data.match_fields;
+    return response;
   }
 
   async function searchBatch(indices, items, { signal, archiveRequest } = {}) {
@@ -386,11 +404,16 @@ const Api = (() => {
   }
 
   /* 查询索引覆盖状态：可搜索路径 + 已检查但无有效场景的跳过路径。 */
-  async function indexCoverage(lancePath) {
-    const r = await fetchJson(
-      `${Config.baseUrl()}/api/v1/index/contents?path=${encodeURIComponent(lancePath)}`);
+  async function indexCoverage(lancePath, previous = null) {
+    const url = `${Config.baseUrl()}/api/v1/index/contents?path=${encodeURIComponent(lancePath)}&compact=1`;
+    const revision = previous?.coverageRevision;
+    const r = await fetchJson(revision ? `${url}&if_revision=${encodeURIComponent(revision)}` : url);
     if (!r.ok || r.data?.success !== true) throw new Error(r.data?.error || '索引覆盖状态读取失败');
     const data = r.data;
+    if (data.unchanged === true) {
+      if (!revision || revision !== data.coverage_revision) throw new Error('索引覆盖版本不匹配');
+      return previous;
+    }
     if (!Array.isArray(data.video_paths) || ['skipped_paths', 'failed_paths', 'processed_paths']
       .some((key) => data[key] !== undefined && !Array.isArray(data[key]))) {
       throw new Error('索引覆盖状态格式无效');
@@ -399,11 +422,16 @@ const Api = (() => {
     const skippedPaths = data.skipped_paths || [];
     const failedPaths = data.failed_paths || [];
     return {
+      coverageRevision: typeof data.coverage_revision === 'string' ? data.coverage_revision : null,
       indexedPaths,
       skippedPaths,
       failedPaths,
-      // 兼容尚未升级的后端：旧响应没有 processed_paths 时退回已索引路径。
-      processedPaths: data.processed_paths || indexedPaths.concat(skippedPaths, failedPaths),
+      // 兼容旧服务额外提供的 processed 路径；紧凑响应按三类路径重建并集。
+      derivedProcessed: !data.processed_paths,
+      get processedPaths() {
+        return data.processed_paths || (!skippedPaths.length && !failedPaths.length
+          ? indexedPaths : [...new Set([...indexedPaths, ...skippedPaths, ...failedPaths])]);
+      },
     };
   }
 

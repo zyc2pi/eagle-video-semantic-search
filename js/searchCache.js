@@ -13,7 +13,7 @@ const SearchCache = (() => {
   const MAX_CACHE_SIZE = 50; // 最多缓存 50 个查询结果
   const MAX_CACHE_AGE_MS = 5 * 60 * 1000; // 外部更新的兼容兜底，读取不延长有效期
   const cache = new Map(); // key -> { results, timestamp, indexNames }
-  const accessOrder = []; // LRU 顺序
+  const MAX_CACHED_MATCHES = 250000; // 同时限制所有查询的累计片段数
   const crypto = require('crypto');
   const UNORDERED_FIELDS = new Set(['indexNames', 'index_names', 'allowedVideoPaths', 'allowed_video_paths']);
 
@@ -49,91 +49,51 @@ const SearchCache = (() => {
     return crypto.createHash('sha256').update(JSON.stringify(canonicalize(params))).digest('hex');
   }
 
-  /**
-   * 获取缓存的搜索结果
-   * @param {Object} params - 搜索参数
-   * @returns {Array|null} 缓存的结果，如果不存在返回 null
-   */
+  // 最多遍历 50 个键，不扫描或序列化片段内容。Map 插入顺序即 LRU 顺序。
+  function pruneExpired(now) {
+    let count = 0;
+    for (const [key, entry] of cache) {
+      if (now - entry.timestamp >= MAX_CACHE_AGE_MS) cache.delete(key);
+      else count += entry.results.length;
+    }
+    return count;
+  }
+
   function get(params) {
     const key = makeKey(params);
+    pruneExpired(Date.now());
     const cached = cache.get(key);
-
-    if (!cached) {
-      return null;
-    }
-    if (Date.now() - cached.timestamp >= MAX_CACHE_AGE_MS) {
-      cache.delete(key);
-      const index = accessOrder.indexOf(key);
-      if (index > -1) accessOrder.splice(index, 1);
-      return null;
-    }
-
-    // 更新访问顺序（LRU）
-    const index = accessOrder.indexOf(key);
-    if (index > -1) {
-      accessOrder.splice(index, 1);
-    }
-    accessOrder.push(key);
-
+    if (!cached) return null;
+    cache.delete(key);
+    cache.set(key, cached);
     return cached.results;
   }
 
-  /**
-   * 存储搜索结果到缓存
-   * @param {Object} params - 搜索参数
-   * @param {Array} results - 搜索结果
-   */
   function set(params, results) {
     const key = makeKey(params);
-
-    // 如果缓存已满，删除最旧的条目
-    if (cache.size >= MAX_CACHE_SIZE && !cache.has(key)) {
-      const oldestKey = accessOrder.shift();
-      cache.delete(oldestKey);
+    const now = Date.now();
+    cache.delete(key);
+    let count = pruneExpired(now);
+    if (results.length > MAX_CACHED_MATCHES) return;
+    while (cache.size >= MAX_CACHE_SIZE || count + results.length > MAX_CACHED_MATCHES) {
+      const oldest = cache.keys().next().value;
+      count -= cache.get(oldest).results.length;
+      cache.delete(oldest);
     }
-
     cache.set(key, {
-      results: results,
-      timestamp: Date.now(),
+      results, timestamp: now,
       indexNames: [...(params.indexNames || params.index_names || [])]
     });
-
-    // 更新访问顺序
-    const index = accessOrder.indexOf(key);
-    if (index > -1) {
-      accessOrder.splice(index, 1);
-    }
-    accessOrder.push(key);
   }
 
-  /**
-   * 清除所有缓存
-   */
   function clear() {
     cache.clear();
-    accessOrder.length = 0;
   }
 
-  /**
-   * 清除特定索引相关的缓存
-   * @param {string} indexName - 索引名称
-   */
   function clearForIndex(indexName) {
-    const keysToDelete = [];
-
-    for (const [key, entry] of cache.entries()) {
-      if (entry.indexNames.includes(indexName)) {
-        keysToDelete.push(key);
-      }
+    for (const [key, entry] of cache) {
+      if (entry.indexNames.includes(indexName)) cache.delete(key);
     }
-
-    keysToDelete.forEach(key => {
-      cache.delete(key);
-      const index = accessOrder.indexOf(key);
-      if (index > -1) {
-        accessOrder.splice(index, 1);
-      }
-    });
   }
 
   /**
@@ -141,6 +101,7 @@ const SearchCache = (() => {
    * @returns {Object} 统计信息
    */
   function stats() {
+    pruneExpired(Date.now());
     return {
       size: cache.size,
       maxSize: MAX_CACHE_SIZE,

@@ -59,9 +59,25 @@ vm.runInNewContext(`${fs.readFileSync(path.join(__dirname, '../js/archiveStore.j
     delete hugeListed.summary.coverMatch;
     assert.deepStrictEqual(plain(await store.readCoverMatchAsync(hugeListed)), { video_path: 'D:/huge.mp4', start_frame: 5, end_frame: 9 });
     assert(Object.getOwnPropertyDescriptor(hugeListed, 'matches').get, 'fallback cover read must not pin matches on entry');
+    // Gzipped large matches asset (> 256 KiB JSON) without summary.coverMatch must extract first match via streaming gunzip without full readFile.
+    const gzipMatches = Array.from({ length: 1800 }, (_, i) => ({
+      video_path: `D:/中文路径/clip_${i}.mp4`, start_frame: i * 10 + 2, end_frame: i * 10 + 9,
+      note: 'padding-'.repeat(20),
+    }));
+    const gzipTopic = store.add({ name: 'gzip-cover', recipe: null, view: {}, matches: gzipMatches });
+    const gzipListed = (await store.listAsync());
+    assert.strictEqual(typeof gzipListed._fingerprint, 'string', 'listAsync preserves manifest _fingerprint');
+    assert.strictEqual(typeof store.list()._fingerprint, 'string', 'list preserves manifest _fingerprint');
+    const gzipEntry = gzipListed.entries.find((item) => item.id === gzipTopic.id);
+    delete gzipEntry.summary.coverMatch;
+    const readsBeforeGzipCover = asyncReads;
+    assert.deepStrictEqual(plain(await store.readCoverMatchAsync(gzipEntry)), { video_path: 'D:/中文路径/clip_0.mp4', start_frame: 2, end_frame: 9 });
+    assert.strictEqual(asyncReads, readsBeforeGzipCover, 'gzip cover streaming read avoids full readFile');
+    assert(Object.getOwnPropertyDescriptor(gzipEntry, 'matches').get, 'gzip streaming cover read keeps matches lazy');
     const emptyTopic = store.add({ name: 'empty', recipe: null, view: {}, matches: [] });
     const emptyListed = store.list().entries.find((item) => item.id === emptyTopic.id);
     assert.strictEqual(await store.readCoverMatchAsync(emptyListed), null);
+    store.remove(gzipTopic.id);
     store.remove(hugeTopic.id);
     store.remove(emptyTopic.id);
     store.setRetention(10, 30);

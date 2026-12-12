@@ -88,7 +88,7 @@ const Dom = (() => {
 /* 图片懒加载：进入视口后再交给 ThumbLoader 入队。 */
 const LazyLoad = (() => {
   let observer = null;
-  const pending = new Map(); // element -> 入队函数；实际请求统一交给 ThumbLoader。
+  const pending = new Map(); // element -> { enqueue, scope }；实际请求统一交给 ThumbLoader。
 
   function init() {
     if (observer || typeof IntersectionObserver === 'undefined') return;
@@ -96,11 +96,11 @@ const LazyLoad = (() => {
       entries.forEach((entry) => {
         if (!entry.isIntersecting) return;
         const img = entry.target;
-        const enqueue = pending.get(img);
-        if (enqueue) {
+        const item = pending.get(img);
+        if (item) {
           pending.delete(img);
           observer.unobserve(img);
-          enqueue();
+          item.enqueue();
         }
       });
     }, {
@@ -109,10 +109,10 @@ const LazyLoad = (() => {
     });
   }
 
-  function observe(img, enqueue) {
+  function observe(img, enqueue, scope = 'search') {
     init();
     if (!observer) { enqueue(); return; }
-    pending.set(img, enqueue);
+    pending.set(img, { enqueue, scope });
     observer.observe(img);
   }
 
@@ -123,10 +123,17 @@ const LazyLoad = (() => {
     }
   }
 
-  function clear() {
-    if (observer) {
+  function clear(scope = null) {
+    if (!observer) return;
+    if (!scope || scope === 'all') {
       pending.forEach((_, img) => observer.unobserve(img));
       pending.clear();
+      return;
+    }
+    for (const [img, item] of pending) {
+      if (item.scope !== scope) continue;
+      observer.unobserve(img);
+      pending.delete(img);
     }
   }
 

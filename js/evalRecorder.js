@@ -178,7 +178,7 @@ const EvalRecorder = (() => {
         steps.at(-1).note = `${indexes.length} 个索引`;
         const cfg = Config.get();
         for (const phase of ['首次', '再次']) {
-          const response = await time(`文本搜索（${phase}）`, () => Api.search('人物 特写', indexes, cfg.threshold, null, cfg));
+          const response = await time(`文本搜索（${phase}）`, () => Api.search('人物 特写', indexes, cfg.threshold, null, cfg, { omitResultGroups: true }));
           const timings = response.data?.timings || {};
           steps.at(-1).note = `${response.data?.matches?.length ?? '?'} 条` + (timings.totalMs != null
             ? `；服务端 ${Math.round(timings.totalMs)}ms（编码 ${Math.round(timings.encodeMs || 0)} / 读索引 ${Math.round(timings.indexLoadMs || 0)} / 打分 ${Math.round(timings.scoreMs || 0)}）` : '');

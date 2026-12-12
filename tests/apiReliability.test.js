@@ -43,6 +43,38 @@ async function main() {
   }
   context.fetch = async () => ({ ok: true, status: 200, json: async () => ({ success: true, video_paths: [], skipped_paths: ['skip'] }) });
   assert.deepStrictEqual(Array.from((await context.Api.indexCoverage('index')).processedPaths), ['skip']);
+  context.fetch = async () => ({ ok: true, json: async () => ({ success: true, video_paths: ['a'],
+    skipped_paths: ['a', 'b'], failed_paths: ['c'], coverage_revision: 'rev1' }) });
+  const snapshot = await context.Api.indexCoverage('index');
+  assert.deepStrictEqual(Array.from(snapshot.processedPaths), ['a', 'b', 'c']);
+  context.fetch = async (url) => ({ ok: true, json: async () => ({ success: true, unchanged: true,
+    coverage_revision: url.includes('&compact=1&if_revision=rev1') ? 'rev1' : 'other' }) });
+  assert.strictEqual(await context.Api.indexCoverage('index', snapshot), snapshot);
+  await assert.rejects(context.Api.indexCoverage('index'), /版本不匹配/);
+  await assert.rejects(context.Api.indexCoverage('index', { coverageRevision: 'wrong' }), /版本不匹配/);
+
+  const search = () => context.Api.search('镜头', ['idx'], 0, null, {}, { omitResultGroups: true });
+  let compact = { success: true, matches: [['动画.mp4', 0, [{ text: '镜头' }], null]],
+    match_fields: ['video_path', 'matched_frame', 'matched_queries', 'optional'] };
+  context.fetch = async (_, options) => {
+    assert.strictEqual(JSON.parse(options.body).compact_matches, true);
+    return { ok: true, json: async () => compact };
+  };
+  assert.deepStrictEqual(JSON.parse(JSON.stringify((await search()).data)), { success: true,
+    matches: [{ video_path: '动画.mp4', matched_frame: 0, matched_queries: [{ text: '镜头' }], optional: null }] });
+  compact = { success: true, match_fields: ['video_path', 'similarity'], matches: [['a']] };
+  await assert.rejects(search(), /数量不一致/);
+  compact.match_fields = ['video_path', 'video_path'];
+  await assert.rejects(search(), /字段表无效/);
+  compact.match_fields = ['__proto__'];
+  await assert.rejects(search(), /字段表无效/);
+  compact = { success: true, matches: [{ video_path: 'legacy' }] };
+  assert.strictEqual((await search()).data.matches[0].video_path, 'legacy');
+  await context.Api.search('镜头', ['idx'], 0, null, {}, { omitResultGroups: true,
+    archiveRequest: async (_, body) => {
+      assert.strictEqual(body.compact_matches, undefined);
+      return { ok: true, data: compact };
+    } });
 
   let sent;
   context.fetch = async (url, options) => { sent = { url, options }; return { ok: true, status: 200, json: async () => ({ success: true }) }; };

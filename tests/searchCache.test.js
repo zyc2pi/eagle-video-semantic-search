@@ -256,12 +256,28 @@ test('缓存五分钟到期且读取不续期', () => {
   try {
     const params = { query: 'ttl' };
     SearchCache.set(params, [{ id: 1 }]);
+    SearchCache.set({ query: 'never revisited' }, []);
     now += 299999;
     assertEqual(SearchCache.get(params), [{ id: 1 }], '到期前可命中');
     now += 1;
+    SearchCache.set({ query: 'fresh' }, []);
     assertEqual(SearchCache.get(params), null, '到期时必须删除旧结果');
-    assertEqual(SearchCache.stats().size, 0, '过期项释放容量');
+    assertEqual(SearchCache.stats().size, 1, '未再访问的过期项一并释放');
   } finally { Date.now = originalNow; }
+});
+
+test('累计片段数限制按最近使用淘汰，过大结果不影响其他键', () => {
+  SearchCache.clear();
+  const large = new Array(100000);
+  const [a, b, c] = ['a', 'b', 'c'].map(query => ({ query }));
+  SearchCache.set(a, large);
+  SearchCache.set(b, large);
+  SearchCache.get(a);
+  SearchCache.set(c, large);
+  assertEqual(SearchCache.get(b), null, '淘汰最久未访问的大结果');
+  SearchCache.set(c, new Array(250001));
+  assertEqual(SearchCache.get(c), null, '过大结果替换时不保留旧值');
+  assertEqual(SearchCache.get(a) === large, true, '其他键保留');
 });
 
 test('索引或服务变化不命中旧缓存', () => {

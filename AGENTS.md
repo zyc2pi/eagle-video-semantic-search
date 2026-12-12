@@ -43,6 +43,37 @@
 较早的任务（TASK-20261207-008 及以前）已原样移至 `TASKS-ARCHIVE.md`，
 需要追溯旧决策或验证边界时查阅；新任务继续记录在本章节顶部。
 
+### TASK-20261212-002 — 5006 搜索响应和索引覆盖联合优化
+
+- 状态：ready-for-human
+- 目标：减少普通文本搜索和重复索引覆盖查询的传输开销，保留完整候选和旧客户端兼容性。
+- 背景：Lance 版本未包含跳过与失败清单，普通结果逐条重复字段名。
+- 验收条件：新旧响应还原后全量结果一致，覆盖版本不变跳过扫描，独立清单变化时刷新。
+- 涉及文件：插件 api、plugin、eagleBridge，后端 api_v1、index_revision，相关测试及契约。
+- 依赖/阻塞：5006 未运行，未启动宿主或服务，真实素材效果未测。
+- 备注：后端 70 项、前端 7 组定向单元和 Edge filter、batch 通过。3 万条合成搜索响应 17,261,235 → 378,572 字节，7 万路径同版本复查 121 字节。见 [工程报告](docs/history/ENGINEERING-REVIEW-20261212.md)。配套后端提交 `1ac0f55`，插件与 TASK-20261212-001 一并提交。
+
+### TASK-20261212-001 — 搜索传输、索引状态、仓库恢复与预览缓存审计改良
+
+- 状态：ready-for-human
+- 目标：阻止恢复时损坏资源和旧编辑版本生效，减少大库重复传输和缓存驻留，修复自动索引与副本、封面状态不一致。
+- 背景：文本响应包含重复结果组，Lance 版本不覆盖跳过和失败清单，分批浏览过的路径未共同核验，预览图旧响应可能按新指纹写回。
+- 验收条件：完整主列表不变，旧版本写入被拒，覆盖读取能识别同版本清单变化，自动任务不重传待确认提交，跨范围正确去重，损坏封面可回源。
+- 涉及文件：js 下 archiveStore、warehouseRecovery、plugin、search、searchCache、evalRecorder、thumbLoader、thumbDiskCache、warehouseCards，相关测试和四份契约。详见 [工程改良报告](docs/history/ENGINEERING-REVIEW-20261212.md)。
+- 依赖/阻塞：未在 Eagle 宿主和真实 5006 服务上验收。界面仍限制导入 128 MiB 以内的仓库包，超限导出已提示。
+- 备注：17 个差异 JS 文件语法检查、18 组定向单元与 8 组 Edge 冒烟通过。10 万条合成结果的 JSON 解析中位数 205 → 117 ms，连续 8 份十万条合成查询的缓存堆增量 189 → 47 MiB。与 TASK-20261212-002 一并提交。
+
+### TASK-20261208-013 — 修复搜索仓库每次切入反复加载与封面破图
+
+- 状态：ready-for-human
+- 根因：存量 39 个主题清单均无 `summary.coverMatch` 且 30 个为 gzip 资源，`ArchiveStore.readCoverMatchAsync` 前 8 KiB 文本读取遇 gzip 魔数必然失败，退回整文件校验/解压/解析全部片段（前 12 张卡主线程耗时 ~1.4 s，全部 39 张约 4.5 s）；切换分类/常用/筛选/视图会重建 `#warehouse-grid` 重复触发上述流程；`WarehouseCards` 在封面地址就绪前就将可见 `<img>` 插入 DOM 导致加载期显示破图与 alt 文本；进入主题或搜索时 `Search` 调用 `ThumbLoader.clear()` 会一并清空仍在排队/懒加载中的仓库封面。
+- 修改：
+  - `js/archiveStore.js`：`readCoverMatchAsync` 对 gzip 资源改用流式 `zlib.createGunzip()` 仅解压首条片段后立即销毁流，并按不可变资源路径做有界内存缓存；`list()`/`listAsync()` 保留不可枚举 `_fingerprint`。本机 39 主题实测冷读由 ~4.5 s 降至 29 ms，二次命中 0 ms。
+  - `js/dom.js` / `js/thumbLoader.js` / `js/search.js`：`LazyLoad` 与 `ThumbLoader` 支持作用域隔离（默认 `'search'`，仓库使用 `'warehouse'`），搜索换页 `ThumbLoader.clear()` 不再取消仓库封面，仍共用 6 并发池；新增同步内存缓存查询 `ThumbLoader.cached(url)` 与 `immediate` 跳过二次观察器。
+  - `js/warehouseCards.js`：缓存已解析封面元数据（按库/主题/revision/updatedAt 隔离），命中内存缩略图时构建卡片即同步直出；异步加载期间先不插入未就绪 `<img>`（解码前隐藏），消除破图；`reuse()` 自动续载未完成或失败的封面。
+  - 同步 `docs/contracts/warehouse.md`、`tests/warehouseResources.test.js`、`tests/thumbnailLoader.test.js`。
+- 验证：全部 44 个 `js/*.js` `node --check` 语法检查、`git diff --check`、全量 36 组单元测试（含新增 gzip 流式首帧读取、`_fingerprint` 保留及 `ThumbLoader`/`LazyLoad` 作用域隔离回归），以及 7 组 Edge 冒烟测试（`smoke:batch`、`smoke:collection`、`smoke:selection`、`smoke:projects`、`smoke:category`、`smoke:layout`、`smoke:result_selection`）全部通过。待在 Eagle 窗口中重载插件验收。
+
 ### TASK-20261208-012 — 仓库 gzip 兼容修复、存量无损瘦身、后端分级闲置释放与实测基线
 
 - 状态：ready-for-human

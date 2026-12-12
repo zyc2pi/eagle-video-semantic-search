@@ -17,7 +17,8 @@ const context = {
       + '\nSearchRecipe.options;') },
   Api: {
     listIndexes: async () => [{ name: 'library_model.lance', model: 'model', path: 'same-index', revision }],
-    search: async (_query, indexes) => {
+    search: async (_query, indexes, _threshold, _paths, _cfg, options) => {
+      assert.strictEqual(options.omitResultGroups, true, '文本检索只请求完整主列表');
       assert.deepStrictEqual(Array.from(indexes), ['same-index']);
       requests++;
       return { ok: true, data: { success: true, matches: [{ version: revision, service, request: requests }] } };

@@ -12,6 +12,11 @@
 
 ## 请求与分数
 
+- 普通文本请求在省略结果组时启用 `compact_matches`，按响应的 `match_fields` 校验并还原每行对象，保留嵌套查询、精排信息、零值和原始帧号。空列表、混合字段及旧服务继续使用原对象格式。仓库后台直接写入请求不启用该选项，批量更新仍使用独立场景表。前后端对支持 gzip 的大响应使用 HTTP 协商压缩。
+
+- 文本检索、主题重放及性能自检传 `omit_result_groups: true`。插件消费主列表 `matches`，按视频分组仍在本地执行。合并查询、阈值、精搜、候选范围和本地放宽条件保持原义。
+- SearchCache 同时限制为 50 个查询、累计 250000 个片段，按最近使用顺序淘汰。单份超过预算仍完整展示，跳过缓存且移除同键旧值。读写和统计会清理全部已过期键，空闲时不设定时器。
+
 - 相似度分数 = cosine × logit_scale(≈100)。文本阈值 fgclip2≈11 / clip≈21；视觉检索独立阈值(≈40)+相对落差截断
 - 单帧来源经 Search.captureFrame()/CoverFrame.capture() 固定 JPEG，携带 image_base64/source_video_path/source_frame/source_fps/source_name。单帧视觉 recipe.config.visualAgg 固定 max，不改全局设置。后端先排除包含源帧的自身镜头，再相对截断及 Top100。同视频其他镜头保留。
 - 找接续画面（2026-11-05）：FrameSearch.continuation 发 kind=`visual`、`payload={video_path,start_frame,end_frame,source_name,source_fps,continuation}`（原始帧，含两端），不截图；后端按 visualSceneFrames 均匀采样、均值池化，只排除与该区间重叠的自身镜头，同视频后续镜头保留。`Config.continuationMode` 为 `end`（片段 original_end_frame 往前 N 秒，不早于片段起点）或 `playhead`（播放头源帧往前 N 秒，不早于 0），`continuationSeconds` 0.2～10，由预览区下拉直接保存。recipe.config.visualAgg 固定 max，不改全局设置；保存为主题后按 sourceItemId 跟随素材移动重放。查询参考区以区间末帧预览图（经 ThumbLoader）显示。只按画面内容匹配，不含运动方向/速度。
@@ -23,6 +28,8 @@
 - 2026-10-21 按用户要求移除眨眼/运镜专项连续帧核验。所有动作词使用普通文本搜索，不自动改写候选、降低阈值、切换重排或绕过缓存；不展示动作核验报告或证据帧。已有主题完整保留，旧核验元数据不再参与预览定位与展示；后续通用视频动作检索方案须单独确认后接入。
 
 ## 本地筛选与范围
+
+- 文件副本核验只复用同一结果、同一库中一次共同核验过的路径集合及其子集。不同批次各自出现过的路径合并显示时重新比较，沿用 FileDedup 的指纹缓存。过期批次不能发布结果，异常批次允许下次重试。
 
 - 手动范围操作优先。应用期间跳过跟随轮询；已发出的选中读取按操作编号和页面上下文校验，迟到结果丢弃。轮询用同一次选中快照判断变化和应用范围。
 

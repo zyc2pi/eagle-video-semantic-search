@@ -25,14 +25,18 @@
 
   let settingsAutoOpened = false;
 
-  function clearSearchCache() {
+  function clearIndexCaches() {
+    coverageGeneration += 1;
+    pendingCoverage.clear();
+    coverageSnapshots.clear();
+    lastIndexSummary = null;
     if (typeof SearchCache !== 'undefined') SearchCache.clear();
   }
 
   function setServiceStatus(state, message) {
     const wasOnline = serviceOnline;
     serviceOnline = state === 'online';
-    if (!serviceOnline || !wasOnline) clearSearchCache();
+    if (!serviceOnline || !wasOnline) clearIndexCaches();
     $('service-dot').className = `dot ${state}`;
     $('service-text').textContent = state === 'starting' ? '加载搜索服务…' : message;
     $('service-text').hidden = serviceOnline;
@@ -131,7 +135,7 @@
       },
       onTerminal() {
         // 失败或任务记录丢失也可能发生在部分写入后，不能继续使用旧结果。
-        clearSearchCache();
+        clearIndexCaches();
       },
       async onDone(status) {
         let cleanup = null;
@@ -250,6 +254,8 @@
     closeIndexModeMenu();
     await ensureIndexOutcomeBaseline();
     if (canSubmit && !canSubmit()) return;
+    // 自动检查期间可能发生手工提交；进入 start 后 submitting 本身就为 true。
+    if (trigger === 'auto' && Indexer.hasPendingJob()) return;
     const result = await Indexer.start(mode, indexHandlers(), {
       canSubmit,
       beforeSubmit: (videos, library) => (!canSubmit || canSubmit()) && confirmFullIndex(mode, trigger, videos, library),
@@ -405,7 +411,7 @@
             if ((await Bridge.resolveLibraryIdentity()).id !== library.id) throw new Error('素材库已切换');
             if (active) { const result = await Api.cancelIndex(job.job_id); if (!result.ok) throw new Error(result.data?.error || '取消失败'); }
             else {
-              clearSearchCache();
+              clearIndexCaches();
               const retry = Indexer.retry(job.job_id, key, indexHandlers());
               updateButtons();
               await retry;
@@ -464,21 +470,39 @@
 
   // ---------- 未索引提醒 / 静默自动索引 ----------
   // 覆盖清单（索引内全部视频路径）体积随库线性增长，开窗、索引完成、自动索引每 10 分钟都会读取。
-  // 索引 revision 未变时复用上次结果；没有 revision 的旧服务每次重新读取。
-  const coverageCache = new Map();
+  // Lance revision 不包含 skipped/failed 清单，跨轮复用必须由服务核对联合版本。
+  const pendingCoverage = new Map();
+  const coverageSnapshots = new Map();
+  let coverageGeneration = 0;
   async function countMissingVideos() {
+    const generation = coverageGeneration;
+    const library = eagle.library.path;
+    const { modelName, port } = Config.get();
+    const ensureCurrent = () => {
+      const cfg = Config.get();
+      if (generation !== coverageGeneration || library !== eagle.library.path
+          || modelName !== cfg.modelName || port !== cfg.port) throw new Error('索引状态已变化，已忽略旧覆盖清单');
+    };
     const videos = await Bridge.collectLibraryVideos();
-    const { paths: indices, revisions } = await Search.findLibraryIndexes(undefined, { withRevisions: true });
+    const { paths: indices, revisions } = await Search.findLibraryIndexes(modelName, { withRevisions: true });
+    ensureCurrent();
     const coverages = [];
     for (let i = 0; i < indices.length; i += 1) {
-      const p = indices[i];
-      const revision = revisions[i];
-      const cached = coverageCache.get(p);
-      if (revision != null && cached?.revision === revision) { coverages.push(cached.coverage); continue; }
-      const coverage = await Api.indexCoverage(p);
-      if (revision != null) coverageCache.set(p, { revision, coverage });
-      else coverageCache.delete(p);
-      coverages.push(coverage);
+      const key = JSON.stringify([port, library, indices[i], revisions[i]]);
+      const request = pendingCoverage.get(key) || Api.indexCoverage(indices[i], coverageSnapshots.get(key));
+      pendingCoverage.set(key, request);
+      try {
+        const coverage = await request;
+        ensureCurrent();
+        coverages.push(coverage);
+        coverageSnapshots.delete(key);
+        if (coverage.coverageRevision) {
+          coverageSnapshots.set(key, coverage);
+          if (coverageSnapshots.size > 4) coverageSnapshots.delete(coverageSnapshots.keys().next().value);
+        }
+      } finally {
+        if (pendingCoverage.get(key) === request) pendingCoverage.delete(key);
+      }
     }
     return Bridge.summarizeIndexCoverage(videos, coverages, { fileExists: Bridge.libraryVideoFileExists });
   }
@@ -509,10 +533,12 @@
   async function refreshIndexHint({ announceOutcome = false } = {}) {
     if (!serviceOnline) return;
     if (Indexer.isRunning() && !announceOutcome) return;
+    const generation = coverageGeneration;
     const hint = $('index-hint');
     try {
       const library = await Bridge.resolveLibraryIdentity();
       const legacy = await Indexer.detectLegacyIndex(library.path, library.index_name);
+      if (generation !== coverageGeneration) return;
 
       // 静默记录旧索引检测结果，不在UI显示，避免打扰用户
       if (legacy && legacy.count > 0) {
@@ -526,6 +552,7 @@
       }
 
       const summary = await countMissingVideos();
+      if (generation !== coverageGeneration) return;
       lastIndexSummary = summary;
       Search.setIndexSummary?.(summary);
 
@@ -561,14 +588,14 @@
   let pluginVisible = false;
 
   async function autoIndexTick() {
-    if (!pluginVisible || !Config.get().autoIndex || Indexer.isRunning()) return;
+    if (!pluginVisible || !Config.get().autoIndex || Indexer.hasPendingJob()) return;
     const generation = autoIndexGeneration;
     const canSubmit = () => generation === autoIndexGeneration && pluginVisible && Config.get().autoIndex && !Search.isBusy();
     try {
       if (!serviceOnline && !(await Service.ensure(setServiceStatus))) return;
-      if (!canSubmit()) return;
+      if (!canSubmit() || Indexer.hasPendingJob()) return;
       const { missing, stale } = await countMissingVideos();
-      if (!canSubmit()) return;
+      if (!canSubmit() || Indexer.hasPendingJob()) return;
       if (missing > 0 || stale > 0) {
         console.log(
           `[AutoIndex] 发现 ${missing} 个新视频、${stale} 个失效路径，自动同步索引`,
@@ -1306,8 +1333,8 @@
     setServiceStatus('starting', '加载搜索服务…');
     Service.resume(setServiceStatus).then((ok) => {
       if (!pluginVisible || !ok) return;
+      // 连接成功时 setServiceStatus 已触发覆盖查询。
       applyAutoIndexSetting();
-      if (!Indexer.isRunning()) refreshIndexHint();
     });
   }
 

@@ -15,6 +15,49 @@ const ArchiveStore = (() => {
   const ASSET_SWEEP_GRACE_MS = 24 * 60 * 60 * 1000;
   const assetSweeps = new Map();
   const backupRefCache = new Map(); // 备份文件 -> { size, mtime, refs }，备份不可变，同一进程内只扫描一次
+  const coverMatchCache = new Map(); // 不可变 matches 资源路径 -> 首条封面片段摘要（避免反复读盘/解压）
+  const COVER_MATCH_CACHE_MAX = 2000;
+  function rememberCoverMatch(filename, value) {
+    if (coverMatchCache.has(filename)) coverMatchCache.delete(filename);
+    coverMatchCache.set(filename, value);
+    while (coverMatchCache.size > COVER_MATCH_CACHE_MAX) {
+      coverMatchCache.delete(coverMatchCache.keys().next().value);
+    }
+    return value;
+  }
+  function readFirstGzipArrayElement(filename) {
+    if (!zlib || typeof zlib.createGunzip !== 'function' || typeof fs.createReadStream !== 'function' || !NodeBuffer) {
+      return Promise.resolve({ done: false });
+    }
+    return new Promise((resolve) => {
+      const source = fs.createReadStream(filename, { highWaterMark: 8192 });
+      const gunzip = zlib.createGunzip({ chunkSize: 8192 });
+      const chunks = [];
+      let totalBytes = 0;
+      let settled = false;
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        source.destroy();
+        gunzip.destroy();
+        resolve(result);
+      };
+      source.on('error', () => finish({ done: false }));
+      gunzip.on('error', () => finish({ done: false }));
+      gunzip.on('end', () => finish({ done: false }));
+      gunzip.on('data', (chunk) => {
+        if (settled) return;
+        chunks.push(chunk);
+        totalBytes += chunk.length;
+        try {
+          const parsed = parseFirstArrayElement(NodeBuffer.concat(chunks, totalBytes).toString('utf8'));
+          if (parsed.done) finish(parsed);
+          else if (totalBytes > 256 * 1024) finish({ done: false });
+        } catch { finish({ done: false }); }
+      });
+      source.pipe(gunzip);
+    });
+  }
   // Only tokens issued by successful in-memory transactions can undo a write.
   // Imports/JSON cannot manufacture a token or expose its retained scene diff.
   const undoTransactions = new WeakMap();
@@ -479,20 +522,17 @@ const ArchiveStore = (() => {
       return revisions.reduce((highest, value) => Number.isSafeInteger(value) && value >= 0
         ? Math.max(highest, value) : highest, 0);
     }
-    function reserveRevisions(data) {
+    function reserveRevisions(data, restoredEntries) {
       let highWater = revisionHighWater(data);
       if (fs.existsSync(revisionClock)) {
         const stored = JSON.parse(fs.readFileSync(revisionClock, 'utf8'));
         if (!Number.isSafeInteger(stored) || stored < 0) throw new Error('仓库版本记录已损坏，未覆盖原仓库');
         highWater = Math.max(highWater, stored);
       }
-      if (data._restoring || data._restoringEntryId !== undefined) {
+      if (restoredEntries.length) {
         if (highWater >= Number.MAX_SAFE_INTEGER) throw new Error('仓库版本已达到上限，未覆盖原仓库');
         highWater += 1;
-        data.entries.forEach((entry) => {
-          if (data._restoring || entry.id === data._restoringEntryId) entry.revision = highWater;
-        });
-        if (data._restoring) data.trash.forEach((item) => { if (recognizedTrash.has(item)) item.entry.revision = highWater; });
+        for (const entry of restoredEntries) entry.revision = highWater;
       }
       // Persist the high-water mark before the manifest. A failed commit may
       // leave a harmless gap, but neither a restore nor a corrupt manifest can
@@ -594,18 +634,26 @@ const ArchiveStore = (() => {
       if (!ref || !Object.getOwnPropertyDescriptor(entry, 'matches')?.get) {
         return coverMatchOf(entry?.matches);
       }
+      const filename = assetPath(ref);
+      if (coverMatchCache.has(filename)) return coverMatchCache.get(filename);
       if (typeof NodeBuffer?.allocUnsafe === 'function') {
-        const handle = await fs.promises.open(assetPath(ref), 'r');
-        let parsed;
+        const handle = await fs.promises.open(filename, 'r');
+        let chunk;
+        let bytesRead = 0;
         try {
-          const chunk = NodeBuffer.allocUnsafe(8192);
-          const { bytesRead } = await handle.read(chunk, 0, chunk.length, 0);
-          parsed = parseFirstArrayElement(chunk.toString('utf8', 0, bytesRead));
+          chunk = NodeBuffer.allocUnsafe(8192);
+          ({ bytesRead } = await handle.read(chunk, 0, chunk.length, 0));
         } finally { await handle.close(); }
-        if (parsed.done) return parsed.value ? coverMatchOf([parsed.value]) : null;
+        const head = chunk.subarray(0, bytesRead);
+        const parsed = isGzip(head)
+          ? await readFirstGzipArrayElement(filename)
+          : parseFirstArrayElement(head.toString('utf8'));
+        if (parsed.done) {
+          return rememberCoverMatch(filename, parsed.value ? coverMatchOf([parsed.value]) : null);
+        }
       }
       const loaded = await hydrateEntry(entry, ['matches'], {});
-      return coverMatchOf(loaded.matches);
+      return rememberCoverMatch(filename, coverMatchOf(loaded.matches));
     }
 
     function unpackEntry(entry, available) {
@@ -690,7 +738,16 @@ const ArchiveStore = (() => {
       return data;
     }
 
-    function write(data, { preserveHistory = false, update } = {}) {
+    // 直接校验引用，不触发 getter，成功后仍可原样复用资源。
+    function verifyEntryAssets(entry) {
+      for (const key of ['matches', 'recipe', 'cover', 'removedMatches']) {
+        const ref = references.get(entry)?.[key];
+        const value = ref ? decodeAsset(ref, fs.readFileSync(assetPath(ref))) : entry[key];
+        if (ref || key === 'matches' || value != null) checkAsset(key, value);
+      }
+    }
+
+    function write(data, { preserveHistory = false, update, restoredEntries = [] } = {}) {
       fs.mkdirSync(dir, { recursive: true });
       const temporary = `${file}.${crypto.randomUUID()}.tmp`;
       let locked = false;
@@ -716,7 +773,7 @@ const ArchiveStore = (() => {
         }
         data.version = 3;
         data.revision = (Number(data.revision) || 0) + 1;
-        reserveRevisions(data);
+        reserveRevisions(data, restoredEntries);
         const policy = retention(data);
         // 0 means keep forever. Unknown/invalid historical trash is never purged.
         if (!preserveHistory && policy.trashDays > 0) data.trash = data.trash.filter((item) => {
@@ -726,11 +783,7 @@ const ArchiveStore = (() => {
           // Presence alone cannot justify purging a historical record. Check
           // only expired candidates, without consuming or changing lazy getters.
           try {
-            for (const key of ['matches', 'recipe', 'cover', 'removedMatches']) {
-              const ref = references.get(item.entry)?.[key];
-              const value = ref ? decodeAsset(ref, fs.readFileSync(assetPath(ref))) : item.entry[key];
-              if (key === 'matches' || value != null) checkAsset(key, value);
-            }
+            verifyEntryAssets(item.entry);
             return false;
           } catch { return true; }
         });
@@ -781,7 +834,9 @@ const ArchiveStore = (() => {
         }
       }
       if (data.imported.length !== before) write(data);
-      return { ...data, warnings };
+      const result = { ...data, warnings };
+      Object.defineProperty(result, '_fingerprint', { value: data._fingerprint });
+      return result;
     }
 
     async function listAsync() {
@@ -804,7 +859,9 @@ const ArchiveStore = (() => {
         catch { warnings.push('有旧存档无法读取，原文件已保留'); }
       }
       if (data.imported.length !== before) write(data);
-      return { ...data, warnings };
+      const result = { ...data, warnings };
+      Object.defineProperty(result, '_fingerprint', { value: data._fingerprint });
+      return result;
     }
 
     async function pruneMissingVideos(inventory, shouldApply) {
@@ -1518,10 +1575,13 @@ const ArchiveStore = (() => {
       if (index < 0) throw new Error('回收站主题已不存在');
       if (!recognizedTrash.has(data.trash[index])) throw new Error('回收站主题格式或资源无效，原始内容已保留');
       const entry = data.trash[index].entry;
+      verifyEntryAssets(entry);
       if (data.entries.some((item) => item.id === entry.id)) { entry.id = crypto.randomUUID(); entry.name += '（恢复副本）'; }
-      entry.revision = (entry.revision || 0) + 1;
       if (entry.categoryId && !data.categories.some((category) => category.id === entry.categoryId)) entry.categoryId = '';
-      data.entries.push(entry); data.trash.splice(index, 1); write(data); return entry;
+      data.entries.push(entry);
+      data.trash.splice(index, 1);
+      write(data, { restoredEntries: [entry] });
+      return entry;
     }
 
     // nameFilter：只解析名称匹配的备份。淘汰旧备份时只需要自有备份，避免每次保存都完整解析迁移遗留的大型备份。
@@ -1609,8 +1669,7 @@ const ArchiveStore = (() => {
       entry.revision = Math.max(Number.isSafeInteger(entry.revision) ? entry.revision : 0,
         Number.isSafeInteger(current.revision) ? current.revision : 0);
       data.entries[index] = entry;
-      Object.defineProperty(data, '_restoringEntryId', { value: id });
-      write(data);
+      write(data, { restoredEntries: [entry] });
       return clone(entry);
     }
 
@@ -1648,8 +1707,8 @@ const ArchiveStore = (() => {
       }
       const raw = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
       Object.defineProperty(data, '_fingerprint', { value: raw == null ? null : digest(raw) });
-      Object.defineProperty(data, '_restoring', { value: true });
-      write(data);
+      const restoredEntries = [...data.entries, ...data.trash.filter((item) => recognizedTrash.has(item)).map((item) => item.entry)];
+      write(data, { restoredEntries });
     }
 
     function exportBundle() {
@@ -1680,16 +1739,24 @@ const ArchiveStore = (() => {
       if (expectedFingerprint !== undefined && data._fingerprint !== expectedFingerprint) {
         throw new Error('仓库已在后台处理期间被其他操作更新，请检查后重新导入');
       }
-      let count = 0;
+      const added = [];
+      const activeIds = new Set(data.entries.map((item) => item.id));
       incoming.categories.forEach((category) => { if (!data.categories.some((item) => item.id === category.id)) data.categories.push(category); });
-      incoming.entries.forEach((entry) => { if (!data.entries.some((item) => item.id === entry.id)) { data.entries.push(entry); count += 1; } });
+      for (const entry of incoming.entries) {
+        if (activeIds.has(entry.id)) continue;
+        activeIds.add(entry.id);
+        data.entries.push(entry);
+        added.push(entry);
+      }
       incoming.trash.forEach((item) => {
         if (!item?.trashId || !data.trash.some((current) => current?.trashId === item.trashId)) data.trash.push(item);
       });
       incoming.quarantine.forEach((item) => {
         if (!data.quarantine.some((current) => JSON.stringify(current) === JSON.stringify(item))) data.quarantine.push(item);
       });
-      write(data); return count;
+      // 已有仓库可能曾经删除过同 ID 主题，旧编辑器不能覆盖重新导入的版本。
+      write(data, { restoredEntries: data._fingerprint != null || fs.existsSync(revisionClock) ? added : [] });
+      return added.length;
     }
 
     function startArchiveWorker(workerData) {

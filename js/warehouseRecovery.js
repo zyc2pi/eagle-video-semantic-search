@@ -1,5 +1,6 @@
 /* 仓库包导入导出、回收站及整库备份恢复。 */
 const WarehouseRecovery = (() => {
+  const MAX_IMPORT_BYTES = 128 * 1024 * 1024;
   function open(hooks) {
     const { $, node, dateText, checkIdle, store, detachTopic, open } = hooks;
     checkIdle();
@@ -60,7 +61,9 @@ const WarehouseRecovery = (() => {
       const url = URL.createObjectURL(blob); const link = node('a');
       link.href = url; link.download = `warehouse-${Date.now()}.json`; link.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      status.textContent = '仓库包已生成';
+      status.textContent = blob.size > MAX_IMPORT_BYTES
+        ? '仓库包已生成，但超过 128 MiB，当前版本无法直接导入。请保留原仓库。'
+        : '仓库包已生成';
     }));
     const input = node('input', 'recovery-file'); input.type = 'file'; input.accept = '.json';
     const moveLabel = node('label', 'recovery-move', '这是搬家后的同一素材库，允许导入异路径仓库（仅快照，更新前需重设条件）');
@@ -68,7 +71,7 @@ const WarehouseRecovery = (() => {
     input.setAttribute('aria-label', '导入同库仓库包（合并，不覆盖同 ID 主题）');
     input.addEventListener('change', () => run(async () => {
       const file = input.files[0]; if (!file) return;
-      if (file.size > 128 * 1024 * 1024) throw new Error('仓库包超过 128 MB，请分批整理后导入');
+      if (file.size > MAX_IMPORT_BYTES) throw new Error('仓库包超过 128 MiB，当前版本无法直接导入。原仓库未更改。');
       guard(); status.textContent = '正在校验并合并仓库包…';
       const text = await file.text(); guard();
       const count = await archive.importBundleAsync(text, { allowLibraryMove: moveCheck.checked });

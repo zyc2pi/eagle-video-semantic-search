@@ -222,6 +222,13 @@ async function run() {
     { fileExists: (filePath) => { checked.push(filePath); return filePath === 'new'; } },
   );
   assert.deepStrictEqual(checked, ['new', 'offline']);
+  const snapshot = { coverageRevision: 'r1', derivedProcessed: true, indexedPaths: ['x', 'y'], failedPaths: ['y', 'z'] };
+  const overlap = bridge.summarizeIndexCoverage([{ filePath: 'Y' }, { filePath: 'y' }, { filePath: 'z' }],
+    [snapshot, { skippedPaths: ['Y', 'Z'] }]);
+  assert.deepStrictEqual({ ...overlap }, { indexed: 2, skipped: 1, failed: 0, missing: 0, offline: 0, stale: 1 });
+  assert.strictEqual(bridge.summarizeIndexCoverage([{ filePath: 'x' }], [snapshot]).stale, 2);
+  const refreshed = bridge.summarizeIndexCoverage([{ filePath: 'y' }, { filePath: 'w' }], [snapshot]);
+  assert.deepStrictEqual({ ...refreshed }, { indexed: 1, skipped: 0, failed: 0, missing: 1, offline: 0, stale: 2 });
   assert.deepStrictEqual({ ...withOffline }, { indexed: 1, skipped: 1, failed: 1, missing: 1, offline: 1, stale: 0 });
   assert.strictEqual(bridge.indexHintText(withOffline), '1 个新视频未索引（另有 1 个源文件缺失）');
   assert.strictEqual(bridge.indexHintText({ missing: 0, offline: 4 }), '4 个素材源文件缺失');

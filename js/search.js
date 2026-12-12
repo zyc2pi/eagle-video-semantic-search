@@ -299,22 +299,23 @@ const Search = (() => {
       }
       if (!uncovered) return;
     }
-    const prevHashes = sameBatch && hashBatch.hashes ? new Map(hashBatch.hashes) : new Map();
-    const checkedPaths = sameBatch && hashBatch.checkedPaths ? new Set(hashBatch.checkedPaths) : new Set();
-    neededPaths.forEach((p) => checkedPaths.add(p));
-    const batch = { matches, library, hashes: prevHashes, checkedPaths, ready: null };
+    // 只有同一批内的路径才互相比较过。分开看过 A、B 不等于已经比较过 A 和 B。
+    const batch = { matches, library, hashes: sameBatch ? hashBatch.hashes : new Map(), checkedPaths: neededPaths, ready: null };
     hashBatch = batch;
     const current = () => hashBatch === batch && lastMatches === matches && eagle.library.path === library;
     batch.ready = FileDedup.prepareFileHashes(scopedMatches, current).then((hashes) => {
-      if (!current() || !hashes.size) return;
-      hashes.forEach((value, key) => batch.hashes.set(key, value));
+      if (!current() || (!hashes.size && !batch.hashes.size)) return;
+      batch.hashes = hashes;
       const visible = new Set(displayList);
       const next = computeDisplayList();
       if (next.length === visible.size && next.every((i) => visible.has(i))) return;
       const position = view.grouped ? captureBrowsePosition() : null;
       render(true);
       if (position) void restoreBrowsePosition(position);
-    }).catch((error) => console.warn('文件副本校验未完成', error));
+    }).catch((error) => {
+      if (current()) batch.checkedPaths.clear();
+      console.warn('文件副本校验未完成', error);
+    });
   }
 
   function deduplicateSameFileMatches(idxs, fileHashes) {
@@ -579,7 +580,7 @@ const Search = (() => {
     });
   }
 
-  async function requestRecipe(recipe, context, signal, { quiet = false, refreshCache = false, batch, omitResultGroups = false, archiveRequest } = {}) {
+  async function requestRecipe(recipe, context, signal, { quiet = false, refreshCache = false, batch, archiveRequest } = {}) {
     const phaseOf = quiet ? () => {} : setPhase;
     const snapshot = await prepare(recipe.config.modelName, batch);
     if (signal?.aborted) { const error = new Error('已取消等待'); error.name = 'AbortError'; throw error; }
@@ -636,13 +637,12 @@ const Search = (() => {
         resp = await Api.searchSequence(payload.sequence, indices, cfg.threshold, context.paths, cfg, requestOptions);
       } else {
         resp = await Api.search(recipe.query, indices, cfg.threshold, context.paths, cfg,
-          { ...requestOptions, jevHealth, aiPlan: payload?.aiPlan || null, omitResultGroups: omitResultGroups || !!batch });
+          { ...requestOptions, jevHealth, aiPlan: payload?.aiPlan || null, omitResultGroups: true });
       }
 
       // 缓存原始新词分数；候选镜头交集与权重在命中缓存后也要重新计算。
       if (canCache && !signal?.aborted && typeof SearchCache !== 'undefined' && resp.ok && resp.data?.success && resp.data?.matches) {
         SearchCache.set(cacheParams, resp.data.matches);
-        console.log('[搜索缓存] 已缓存结果');
       }
     }
     if (payload?.composition && resp.ok && resp.data?.success && typeof ShotTools !== 'undefined') {
@@ -906,7 +906,7 @@ const Search = (() => {
       const context = await SearchRecipe.resolve(recipe);
       const paths = new Set([...candidatePaths].filter((path) => context.paths == null || context.paths.has(path)));
       if (!paths.size) return { matches: [], candidates: 0 };
-      const resp = await requestRecipe(recipe, { ...context, paths }, backgroundSignal, { quiet: true, omitResultGroups: true });
+      const resp = await requestRecipe(recipe, { ...context, paths }, backgroundSignal, { quiet: true });
       if (backgroundSignal.aborted) { const error = new Error('已取消检查'); error.name = 'AbortError'; throw error; }
       if (!resp.ok || !resp.data?.success) throw new Error(resp.data?.error || '搜索失败');
       return { matches: identifyMatches(applyScope(resp.data.matches || [], paths)), candidates: paths.size };
@@ -919,7 +919,7 @@ const Search = (() => {
       const context = await SearchRecipe.resolve(recipe);
       const paths = new Set([...candidatePaths].filter((path) => context.paths == null || context.paths.has(path)));
       if (!paths.size) return { matches: [], candidates: 0 };
-      const resp = await requestRecipe(recipe, { ...context, paths }, controller.signal, { omitResultGroups: true });
+      const resp = await requestRecipe(recipe, { ...context, paths }, controller.signal);
       if (generation !== requestGeneration || controller.signal.aborted) {
         const error = new Error('已取消检查'); error.name = 'AbortError'; throw error;
       }
@@ -2092,7 +2092,7 @@ const Search = (() => {
     cancelUserSearch,
     pausePreview() { closePreview(); stopHoverPreview(); },
     captureCover, captureFrame, stepPreviewFrame, getPreviewSourceFrame,
-    loadThumbnail: (img, url, onError) => ThumbLoader.load(img, url, onError),
+    loadThumbnail: (img, url, onError, options) => ThumbLoader.load(img, url, onError, options),
     setArchiveTime(time) {
       SearchRecipe.bounds(time);
       if (JSON.stringify(archiveTime) === JSON.stringify(time)) return;

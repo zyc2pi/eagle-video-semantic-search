@@ -217,6 +217,19 @@ async function run() {
     await inspect.getHashBatch().ready;
     assert.strictEqual(openedPaths.includes(lowCopyA.toLowerCase()), true, '放宽 minScore 后应增量补核新露出的副本');
     assert.deepStrictEqual(Array.from(inspect.computeDisplayList()), [0, 1], '补核完成后应隐藏新露出的低分重复副本');
+
+    inspect.setMatches(matches);
+    for (const i of [0, 1]) {
+      inspect.scheduleFileHashes([i]);
+      await inspect.getHashBatch().ready;
+    }
+    inspect.scheduleFileHashes([0, 1]);
+    const combined = inspect.getHashBatch();
+    await combined.ready;
+    assert.deepStrictEqual(Array.from(inspect.computeDisplayList({ preIdxs: [0, 1] })), [0],
+      '两个文件夹各自单独显示后，合并范围仍要核对跨文件夹副本');
+    inspect.scheduleFileHashes([1]);
+    assert.strictEqual(inspect.getHashBatch(), combined, '收窄已核对的范围应复用同一批次');
   } finally {
     fs.promises.open = realOpen;
   }

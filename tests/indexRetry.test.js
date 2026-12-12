@@ -30,7 +30,7 @@ async function main() {
     require, console: { ...console, error() {} }, SearchCache, clearTimeout: () => { scheduled = null; },
     setTimeout: (callback, ms) => { scheduled = { callback, ms }; return 1; },
     Config: { get: () => ({ scopeMode: 'all', scopeLibrary: library.path, scopeFolderIds: [], scopeExcludeFolderIds: [], modelName: 'model' }) },
-    Search: { isBusy: () => false, hasInspirationScope: () => false },
+    Search: { isBusy: () => false, hasResults: () => false, hasInspirationScope: () => false },
     document: { addEventListener() {}, getElementById: node, querySelectorAll: () => [], body: new Element(), createElement: tag => new Element(tag), createTextNode: text => ({ textContent: text }) },
     window: { addEventListener() {} },
     eagle: { library: { path: library.path }, onPluginCreate() {}, onPluginShow() {}, onPluginRun() {}, onPluginHide() {}, onPluginBeforeExit() {}, onThemeChanged() {}, onLibraryChanged() {} },
@@ -55,7 +55,7 @@ async function main() {
     vm.runInContext(fs.readFileSync(path.join(__dirname, `../js/${name}.js`), 'utf8'), context);
   }
   const plugin = fs.readFileSync(path.join(__dirname, '../js/plugin.js'), 'utf8');
-  vm.runInContext(plugin.replace('  eagle.onPluginCreate(', '  this.hooks = { openIndexJobs, openScopeDialog, openStats: LibraryTools.openStats, setServiceStatus };\n  eagle.onPluginCreate('), context);
+  vm.runInContext(plugin.replace('  eagle.onPluginCreate(', '  this.hooks = { openIndexJobs, openScopeDialog, openStats: LibraryTools.openStats, setServiceStatus, countMissingVideos, indexHandlers, autoIndexTick, show: () => { pluginVisible = serviceOnline = true; } };\n  eagle.onPluginCreate('), context);
 
   SearchCache.clear();
   SearchCache.set({ query: 'before retry' }, [{ id: 1 }]);
@@ -112,6 +112,43 @@ async function main() {
   await context.hooks.openStats();
   assert(!node('stats-body').innerHTML.includes(malicious), '统计错误中的 HTML 不可注入');
   assert(node('stats-body').innerHTML.includes('&lt;img'));
+
+  context.Bridge.collectLibraryVideos = async () => ['a'];
+  context.Bridge.summarizeIndexCoverage = (_, [coverage]) => coverage;
+  context.Search.findLibraryIndexes = async () => ({ paths: ['idx'], revisions: ['same'] });
+  let reads = 0;
+  context.Api.indexCoverage = async () => (++reads === 1 ? { missing: 1 } : { skipped: 1 });
+  assert.strictEqual((await context.hooks.countMissingVideos()).missing, 1);
+  context.hooks.indexHandlers().onTerminal();
+  assert.strictEqual((await context.hooks.countMissingVideos()).skipped, 1, '仅跳过清单变化也要刷新');
+  let finish;
+  context.Api.indexCoverage = () => new Promise((resolve) => { finish = resolve; reads++; });
+  const old = context.hooks.countMissingVideos();
+  const concurrent = context.hooks.countMissingVideos();
+  await new Promise(setImmediate);
+  assert.strictEqual(reads, 3, '仅共享同一轮在途查询');
+  context.hooks.indexHandlers().onTerminal();
+  finish({ missing: 1 });
+  for (const result of await Promise.allSettled([old, concurrent])) assert.strictEqual(result.status, 'rejected');
+  context.hooks.show();
+  context.Config.get = () => ({ autoIndex: true, indexOutcomeLibrary: library.path });
+  let starts = 0;
+  context.Indexer.start = async () => { starts++; return { started: true, count: 1 }; };
+  context.Indexer.hasPendingJob = () => true;
+  context.Api.indexCoverage = async () => ({ missing: 1, stale: 0 });
+  await context.hooks.autoIndexTick();
+  assert.strictEqual(starts, 0, '自动索引不能代替用户重传结果未知的提交');
+  context.Indexer.hasPendingJob = () => false;
+  await context.hooks.autoIndexTick();
+  assert.strictEqual(starts, 1, '无在途任务时仍可自动提交');
+  const previous = [];
+  const snapshot = { coverageRevision: 'v1', missing: 0 };
+  context.Api.indexCoverage = async (_, cached) => { previous.push(cached); return snapshot; };
+  await context.hooks.countMissingVideos();
+  await context.hooks.countMissingVideos();
+  context.hooks.indexHandlers().onTerminal();
+  await context.hooks.countMissingVideos();
+  assert.deepStrictEqual(previous, [undefined, snapshot, undefined], '复用必须发起条件请求，终态清除快照');
   console.log('index retry monitoring, terminal cache invalidation, service changes and escaped error regression passed');
 }
 

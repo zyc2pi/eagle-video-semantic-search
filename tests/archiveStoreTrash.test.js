@@ -76,6 +76,8 @@ const getManifest = (location) => path.join(location, 'warehouse', fs.readdirSyn
     const asset = path.join(manifest.replace(/\.json$/, '-assets'), upgraded.trash[0].entry.matchesRef);
     const beforeCorruption = fs.readFileSync(manifest, 'utf8');
     fs.writeFileSync(asset, '[]');
+    assert.throws(() => store.restore(trashId), /校验失败/);
+    assert.strictEqual(fs.readFileSync(manifest, 'utf8'), beforeCorruption, 'failed restore keeps the trash record intact');
     assert.throws(() => store.restoreBackup(trashBackup.name), /校验失败/);
     assert.strictEqual(fs.readFileSync(manifest, 'utf8'), beforeCorruption);
     const expired = JSON.parse(beforeCorruption);
@@ -90,6 +92,22 @@ const getManifest = (location) => path.join(location, 'warehouse', fs.readdirSyn
     store.category('add', '', 'preserve broken trash');
     assert.strictEqual(JSON.parse(fs.readFileSync(manifest, 'utf8')).trash[0].entry.matchesRef, upgraded.trash[0].entry.matchesRef);
     assert.throws(() => store.restore(trashId), /原始内容已保留/);
+    const merge = context.archive.open(path.join(root, 'merge'), library);
+    const topic = merge.add({ name: 'old', recipe: { query: 'old' }, view: {}, matches: [] });
+    const oldBundle = merge.exportBundle();
+    merge.setFavorite(topic.id, true, topic.updatedAt, 0);
+    const editor = merge.list().entries[0];
+    merge.remove(topic.id);
+    const other = merge.add({ name: 'other', recipe: { query: 'other' }, view: {}, matches: [] });
+    assert.strictEqual(merge.importBundle(oldBundle), 1);
+    merge.setCover(topic.id, { dataUrl: 'data:image/jpeg;base64,YQ==', frame: 1 });
+    assert.throws(() => merge.replace(editor, editor.updatedAt), /已被其他操作更新/);
+    const current = merge.list().entries.find((item) => item.id === topic.id);
+    assert.strictEqual(current.cover.frame, 1);
+    merge.remove(topic.id);
+    const reactivated = merge.restore(merge.list().trash.find((item) => item.entry.favorite).trashId);
+    assert(reactivated.revision > current.revision, 'restoring older trash must advance past prior editors');
+    assert.strictEqual(merge.list().entries.find((item) => item.id === other.id).revision || 0, 0);
     console.log('trash references, lazy restore, portable bundle, migration and damaged-resource preservation tests passed');
   } finally {
     if (path.dirname(root) === os.tmpdir() && path.basename(root).startsWith('eagle-trash-test-')) fs.rmSync(root, { recursive: true, force: true });

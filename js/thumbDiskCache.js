@@ -12,6 +12,7 @@ const ThumbDiskCache = (() => {
   let indexFile = null;
   // key -> { f: 文件名, b: 字节数, s: 素材指纹, m: 图片类型 }；Map 顺序即最近访问顺序。
   const entries = new Map();
+  const writing = new Map();
   let totalBytes = 0;
   let maxEntries = 5000;
   let maxBytes = 128 * 1024 * 1024;
@@ -35,6 +36,11 @@ const ThumbDiskCache = (() => {
   function stampOf(video) {
     const item = typeof Bridge !== 'undefined' ? Bridge.itemForPath(video) : null;
     return item ? `${item.size ?? ''}:${item.lastModified ?? ''}` : null;
+  }
+
+  function stamp(url) {
+    const target = parse(url);
+    return target ? stampOf(target.video) : null;
   }
 
   function scheduleSave() {
@@ -117,23 +123,29 @@ const ThumbDiskCache = (() => {
   function active() { return enabled && maxEntries > 0 && maxBytes > 0; }
 
   /* 命中返回 data URL；文件缺失、素材已变化或读取失败返回 null，由调用方改走网络。 */
-  async function read(url) {
+  async function readEntry(url) {
     if (!active()) return null;
     const target = parse(url);
     const entry = target && entries.get(target.key);
     if (!entry) return null;
     const stamp = stampOf(target.video);
-    if (stamp && entry.s && stamp !== entry.s) { drop(target.key); return null; }
+    if (stamp && stamp !== entry.s) { drop(target.key); return null; }
+    const invalidate = () => { if (entries.get(target.key) === entry) drop(target.key); };
     try {
       const data = await fs.promises.readFile(path.join(dir, entry.f));
-      if (entries.get(target.key) !== entry) return null;
+      if (entries.get(target.key) !== entry || stamp !== stampOf(target.video)) return null;
+      if (data.length !== entry.b) { invalidate(); return null; }
       entries.delete(target.key); entries.set(target.key, entry);
       scheduleSave();
-      return `data:${entry.m || 'image/jpeg'};base64,${data.toString('base64')}`;
+      return { source: `data:${entry.m || 'image/jpeg'};base64,${data.toString('base64')}`, invalidate };
     } catch {
-      drop(target.key);
+      invalidate();
       return null;
     }
+  }
+
+  async function read(url) {
+    return (await readEntry(url))?.source || null;
   }
 
   /* 成功解码的图片写入磁盘；已有同指纹记录时只更新访问顺序。 */
@@ -153,20 +165,24 @@ const ThumbDiskCache = (() => {
       scheduleSave();
       return;
     }
+    if (writing.get(target.key)?.s === stamp) return;
     const data = Buffer.from(match[2], 'base64');
     if (!data.length || data.length > maxBytes) return;
-    const file = `${crypto.createHash('sha1').update(target.key).digest('hex')}.img`;
+    // 各代写入使用独立文件，旧读取的异步清理不能删除刚写好的新图。
+    const file = `${crypto.randomBytes(20).toString('hex')}.img`;
     const entry = { f: file, b: data.length, s: stamp, m: match[1] };
+    writing.set(target.key, entry);
     fs.promises.writeFile(path.join(dir, file), data).then(() => {
-      // 同一键沿用同一文件名，替换时只更新记录，不能删除刚写入的文件。
-      const previous = entries.get(target.key);
-      if (previous) totalBytes -= previous.b;
-      entries.delete(target.key);
+      if (writing.get(target.key) !== entry || stamp !== stampOf(target.video) || !active()) {
+        return fs.promises.unlink(path.join(dir, file));
+      }
+      drop(target.key);
       entries.set(target.key, entry);
       totalBytes += entry.b;
       trim();
       scheduleSave();
-    }).catch((error) => console.warn('预览图磁盘缓存写入失败', error.message));
+    }).catch((error) => console.warn('预览图磁盘缓存写入失败', error.message))
+      .finally(() => { if (writing.get(target.key) === entry) writing.delete(target.key); });
   }
 
   /* 全库清理后移除已不在库中的视频的预览图；其余视频的缓存继续保留。 */
@@ -189,5 +205,5 @@ const ThumbDiskCache = (() => {
     return byVideo;
   }
 
-  return { init, configure, read, write, prune, frameCatalog, stats: () => ({ entries: entries.size, bytes: totalBytes }) };
+  return { init, configure, stamp, read, readEntry, write, prune, frameCatalog, stats: () => ({ entries: entries.size, bytes: totalBytes }) };
 })();

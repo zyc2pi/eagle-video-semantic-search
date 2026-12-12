@@ -76,52 +76,35 @@ const Bridge = (() => {
   }
 
   /* 把一个或多个索引的覆盖清单映射回当前 Eagle 素材库。 */
+  // 联合版本未变时，Api 返回同一份只读快照。只复用路径分类，每次仍核对当前库和离线文件。
+  const coverageBySnapshot = new WeakMap();
   function summarizeIndexCoverage(videos, coverages, { fileExists = null } = {}) {
-    const indexed = new Set();
-    const skipped = new Set();
-    const failed = new Set();
-    const processed = new Set();
-    (coverages || []).forEach((coverage) => {
-      (coverage.indexedPaths || []).forEach((p) => indexed.add(normalizePath(p)));
-      (coverage.skippedPaths || []).forEach((p) => skipped.add(normalizePath(p)));
-      (coverage.failedPaths || []).forEach((p) => failed.add(normalizePath(p)));
-      (coverage.processedPaths || []).forEach((p) => processed.add(normalizePath(p)));
-    });
-    indexed.forEach((p) => processed.add(p));
-    skipped.forEach((p) => processed.add(p));
-    failed.forEach((p) => processed.add(p));
-
-    const currentPaths = new Set(
-      (videos || []).map((video) => normalizePath(video.filePath)),
-    );
-    let staleCount = 0;
-    processed.forEach((path) => {
-      if (!currentPaths.has(path)) staleCount += 1;
-    });
-
-    let indexedCount = 0;
-    let skippedCount = 0;
-    let failedCount = 0;
-    let missingCount = 0;
-    let offlineCount = 0;
-    (videos || []).forEach((video) => {
-      const path = normalizePath(video.filePath);
-      if (indexed.has(path)) indexedCount += 1;
-      else if (skipped.has(path)) skippedCount += 1;
-      else if (failed.has(path)) failedCount += 1;
-      else if (!processed.has(path)) {
-        if (fileExists && !fileExists(video.filePath)) offlineCount += 1;
-        else missingCount += 1;
+    const snapshot = coverages?.length === 1 && coverages[0].coverageRevision ? coverages[0] : null;
+    let status = snapshot && coverageBySnapshot.get(snapshot);
+    if (!status) {
+      status = new Map();
+      // 从低到高覆盖，保证跨索引时 indexed 优先于 skipped、failed 和旧服务的 processed。
+      for (const kind of ['processed', 'failed', 'skipped', 'indexed']) {
+        for (const coverage of coverages || []) {
+          if (kind === 'processed' && coverage.derivedProcessed) continue;
+          for (const path of coverage[kind + 'Paths'] || []) status.set(normalizePath(path), kind);
+        }
       }
-    });
-    return {
-      indexed: indexedCount,
-      skipped: skippedCount,
-      failed: failedCount,
-      missing: missingCount,
-      offline: offlineCount,
-      stale: staleCount,
-    };
+      if (snapshot) coverageBySnapshot.set(snapshot, status);
+    }
+    const summary = { indexed: 0, skipped: 0, failed: 0, missing: 0, offline: 0, stale: 0 };
+    const matched = new Set();
+    for (const video of videos || []) {
+      const path = normalizePath(video.filePath);
+      const kind = status.get(path);
+      if (kind) {
+        matched.add(path);
+        if (kind !== 'processed') summary[kind]++;
+      } else if (fileExists && !fileExists(video.filePath)) summary.offline++;
+      else summary.missing++;
+    }
+    summary.stale = status.size - matched.size;
+    return summary;
   }
 
   function libraryVideoFileExists(path) {

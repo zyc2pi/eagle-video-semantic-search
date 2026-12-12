@@ -9,6 +9,8 @@ const WarehouseCards = (() => {
     let thumbnailObserver;
     let warehouseRenderToken = 0;
     let renderedSignature = null;
+    const coverCache = new Map();
+    const COVER_CACHE_MAX = 1000;
     const selectedEntries = new Set();
     let visibleEntryIds = [];
     let selectionAnchor = null;
@@ -17,6 +19,23 @@ const WarehouseCards = (() => {
     let cancelBoxSelection = () => {};
     const pageSize = 60;
     const viewPreferenceKey = 'eagle-semantic-warehouse-view';
+
+    const coverKey = (entry) => `${SearchRecipe.normalize(state.library)}|${entry.id}|${entry.revision || 0}|${entry.updatedAt || ''}`;
+    function rememberCover(key, value) {
+      if (coverCache.has(key)) coverCache.delete(key);
+      coverCache.set(key, value);
+      while (coverCache.size > COVER_CACHE_MAX) {
+        coverCache.delete(coverCache.keys().next().value);
+      }
+      return value;
+    }
+    const cachedThumb = (url) => (typeof ThumbLoader !== 'undefined' && typeof ThumbLoader.cached === 'function'
+      ? ThumbLoader.cached(url) : null);
+    function coverInfoFromMatch(match) {
+      if (!match?.video_path) return { kind: 'empty' };
+      const frame = Math.min(Math.max(Number(match.start_frame) || 0, 3), Number(match.end_frame) || 3);
+      return { kind: 'default', videoPath: match.video_path, frame };
+    }
 
     function computeSignature(snapshot) {
       const query = $('warehouse-query').value.trim().toLocaleLowerCase();
@@ -63,6 +82,22 @@ const WarehouseCards = (() => {
       syncBatchActions();
       if (!wasWarehouse && position) restoreScroll(grid, position, true);
       else if (wasWarehouse) hidePositionNotice();
+      if (thumbnailObserver) {
+        grid.querySelectorAll('.warehouse-cover').forEach((cover) => {
+          const failedImg = cover.querySelector('img[data-thumbnail-failed]');
+          if (failedImg) {
+            failedImg.remove();
+            cover.dataset.coverState = 'pending';
+          } else if (cover.dataset.coverState === 'error' && cover.querySelector('img')) {
+            // 服务重连已经对原图发起重试，避免重新进入仓库时插入第二张图。
+            return;
+          }
+          if (cover.dataset.coverState === 'pending' || cover.dataset.coverState === 'error') {
+            thumbnailObserver.unobserve(cover);
+            thumbnailObserver.observe(cover);
+          }
+        });
+      }
       return true;
     }
 
@@ -76,6 +111,9 @@ const WarehouseCards = (() => {
       clearTimeout(queryTimer);
       closeContextMenu();
       thumbnailObserver?.disconnect();
+      if (typeof ThumbLoader !== 'undefined' && typeof ThumbLoader.clear === 'function') {
+        ThumbLoader.clear('warehouse');
+      }
       const grid = $('warehouse-grid');
       grid.replaceChildren();
       grid.scrollTop = 0;
@@ -105,7 +143,7 @@ const WarehouseCards = (() => {
         grid.appendChild(empty);
         return;
       }
-      // 自选封面直接读快照；默认封面只读首帧摘要（不整包 hydrate matches），限制并发避免大库刷新峰值。
+      // 自选封面直接读快照；默认封面优先命中已解析缓存/首帧摘要（不整包 hydrate matches），限制并发避免大库刷新峰值。
       const entriesById = new Map(entries.map((entry) => [entry.id, entry]));
       const coverQueue = [];
       let coverRunning = 0;
@@ -116,39 +154,101 @@ const WarehouseCards = (() => {
           Promise.resolve().then(task).finally(() => { coverRunning -= 1; drainCoverQueue(); });
         }
       };
+      const loadDefaultCover = async (cover, entry, key) => {
+        const archive = store();
+        let match;
+        try {
+          match = typeof archive.readCoverMatchAsync === 'function'
+            ? await archive.readCoverMatchAsync(entry)
+            : (await archive.hydrateEntry(entry, ['matches'], {})).matches?.[0];
+        } catch {
+          if (cover.isConnected) {
+            cover.dataset.coverState = 'error';
+            cover.title = '封面或结果资源无法读取，请从历史版本恢复';
+          }
+          return;
+        }
+        if (token !== warehouseRenderToken || !cover.isConnected) return;
+        const info = rememberCover(key, coverInfoFromMatch(match));
+        applyCoverImage(cover, entry, info, key);
+      };
+      const applyCoverImage = (cover, entry, info, key) => {
+        if (!info || info.kind === 'empty') {
+          cover.dataset.coverState = 'empty';
+          return;
+        }
+        if (info.kind === 'custom') {
+          const image = node('img');
+          image.alt = `${entry.name}的自选封面`;
+          image.onerror = () => {
+            image.onerror = null;
+            image.remove();
+            coverCache.delete(key);
+            if (token === warehouseRenderToken && cover.isConnected) {
+              cover.dataset.coverState = 'loading';
+              void loadDefaultCover(cover, entry, key);
+            }
+          };
+          image.src = info.dataUrl;
+          cover.prepend(image);
+          cover.dataset.coverState = 'loaded';
+          return;
+        }
+        const url = Api.previewUrl(info.videoPath, info.frame);
+        const cached = cachedThumb(url);
+        const image = node('img');
+        image.alt = `${entry.name}的片段封面`;
+        if (cached) {
+          image.src = cached;
+          cover.prepend(image);
+          cover.dataset.coverState = 'loaded';
+          return;
+        }
+        // 在图片解码完成前保持隐藏，避免 Chromium 渲染破图图标与 alt 文本。
+        image.style.visibility = 'hidden';
+        image.addEventListener('load', () => {
+          image.style.visibility = '';
+          cover.dataset.coverState = 'loaded';
+        }, { once: true });
+        cover.prepend(image);
+        cover.dataset.coverState = 'loading';
+        Search.loadThumbnail(image, url, () => {
+          const item = Bridge.itemForPath(info.videoPath);
+          if (item?.thumbnailURL) {
+            Search.loadThumbnail(image, item.thumbnailURL, () => {
+              cover.dataset.coverState = 'error';
+            }, { scope: 'warehouse', immediate: true, fallback: true });
+          } else {
+            cover.dataset.coverState = 'error';
+          }
+        }, { scope: 'warehouse', immediate: true });
+      };
       const loadCoverCard = async (cover, entry) => {
         if (token !== warehouseRenderToken || !cover.isConnected) return;
+        if (cover.dataset.coverState === 'loaded' || cover.dataset.coverState === 'empty') return;
+        const key = coverKey(entry);
+        const cachedInfo = coverCache.get(key);
+        if (cachedInfo) {
+          applyCoverImage(cover, entry, cachedInfo, key);
+          return;
+        }
+        cover.dataset.coverState = 'loading';
         const archive = store();
         try { await archive.hydrateEntry(entry, ['cover']); }
-        catch { if (cover.isConnected) cover.title = '封面或结果资源无法读取，请从历史版本恢复'; return; }
-        if (token !== warehouseRenderToken || !cover.isConnected) return;
-        const image = node('img');
-        image.alt = entry.cover ? `${entry.name}的自选封面` : `${entry.name}的片段封面`;
-        cover.prepend(image);
-        const loadDefault = async () => {
-          let match;
-          try {
-            match = typeof archive.readCoverMatchAsync === 'function'
-              ? await archive.readCoverMatchAsync(entry)
-              : (await archive.hydrateEntry(entry, ['matches'], {})).matches?.[0];
-          } catch {
-            image.remove();
-            if (cover.isConnected) cover.title = '封面或结果资源无法读取，请从历史版本恢复';
-            return;
+        catch {
+          if (cover.isConnected) {
+            cover.dataset.coverState = 'error';
+            cover.title = '封面或结果资源无法读取，请从历史版本恢复';
           }
-          if (token !== warehouseRenderToken || !cover.isConnected || !image.isConnected) return;
-          if (!match) { image.remove(); return; }
-          const frame = Math.min(Math.max(Number(match.start_frame) || 0, 3), Number(match.end_frame) || 3);
-          Search.loadThumbnail(image, Api.previewUrl(match.video_path, frame), () => {
-            const item = Bridge.itemForPath(match.video_path);
-            if (item?.thumbnailURL) Search.loadThumbnail(image, item.thumbnailURL, () => image.remove());
-            else image.remove();
-          });
-        };
+          return;
+        }
+        if (token !== warehouseRenderToken || !cover.isConnected) return;
         if (/^data:image\/jpeg;base64,/.test(entry.cover?.dataUrl || '')) {
-          image.onerror = () => { image.onerror = null; void loadDefault(); };
-          image.src = entry.cover.dataUrl;
-        } else await loadDefault();
+          const info = rememberCover(key, { kind: 'custom', dataUrl: entry.cover.dataUrl });
+          applyCoverImage(cover, entry, info, key);
+          return;
+        }
+        await loadDefaultCover(cover, entry, key);
       };
       const observer = new IntersectionObserver((observations) => {
         observations.forEach((observation) => {
@@ -173,6 +273,17 @@ const WarehouseCards = (() => {
         const cover = node('div', 'warehouse-cover');
         cover.dataset.id = entry.id;
         cover.append(node('span', 'warehouse-cover-mark', entry.name.slice(0, 2)));
+        const key = coverKey(entry);
+        const knownCover = coverCache.get(key)
+          || (!Object.getOwnPropertyDescriptor(entry, 'cover')?.get && !entry.cover && entry.summary?.coverMatch?.video_path
+            ? coverInfoFromMatch(entry.summary.coverMatch) : null);
+        const instantReady = knownCover && (knownCover.kind === 'custom' || knownCover.kind === 'empty'
+          || (knownCover.kind === 'default' && !!cachedThumb(Api.previewUrl(knownCover.videoPath, knownCover.frame))));
+        if (instantReady) {
+          applyCoverImage(cover, entry, knownCover, key);
+        } else {
+          cover.dataset.coverState = 'pending';
+        }
         const body = node('div', 'warehouse-card-body');
         body.title = entry.name;
         const heading = node('div', 'warehouse-card-heading');
@@ -232,7 +343,7 @@ const WarehouseCards = (() => {
         update.addEventListener('click', () => attempt(() => refreshEntry(entry)));
         actions.append(favorite, chooseCover, edit, update);
         card.append(openButton, actions);
-        observer.observe(cover);
+        if (!instantReady) observer.observe(cover);
         return card;
       };
       let rendered = 0;
